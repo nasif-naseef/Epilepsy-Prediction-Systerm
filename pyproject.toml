@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seizure"
-version = "0.4.0"
+version = "0.5.0"
 description = "Seizure detection from single-channel EEG segments (research prototype)"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from seizure import (
+    analyze,
     load_dataset,
     load_patient_csv,
     plot_recording,
@@ -21,6 +22,7 @@ from seizure.data import FEATURE_COLUMNS
 from seizure.features import EEGFeatures
 from seizure.models import PrefitMajorityVote
 from seizure.monitor import Monitor, read_samples, run
+from seizure.plotting import MAX_POINTS
 from seizure.predict import smooth
 from seizure.report import build_report
 from seizure.training import cross_validate, load_model, load_model_info, model_path
@@ -306,3 +308,37 @@ def test_build_report(small_dataset, tmp_path):
     assert "| Random Forest |" in text and "Amplitude scale" in text
     for png in ("curves", "confusion", "importance", "robustness"):
         assert (tmp_path / "rep" / f"{png}.png").exists()
+
+
+# Analysis (shared by the GUI and exports) ----------------------------------
+
+
+def test_analyze_example(small_dataset, tmp_path):
+    model, _, _ = train("rf", small_dataset, tmp_path, log=lambda _: None)
+    a = analyze(model, "Input/Continuous_example.csv")
+    assert a.continuous and a.seconds == 69
+    assert a.seizure_seconds == sum(e.duration for e in a.episodes)
+    table = a.table()
+    assert list(table.columns) == ["start_s", "end_s", "seizure", "score"]
+    assert table.end_s.iloc[-1] == 69 and table.seizure.sum() == a.seizure_seconds
+
+
+def test_analyze_ignores_sampling_rate_for_segment_files():
+    a = analyze(Threshold(), "Input/Patient1.csv", sampling_rate=256)
+    assert not a.continuous and a.sampling_rate == 178 and a.seconds == 1
+
+
+def test_episodes_have_scores(tmp_path):
+    signal = np.repeat([-1, 1, 1, 1, -1], 178).astype(float)
+    path = tmp_path / "s.csv"
+    pd.DataFrame({"eeg": signal}).to_csv(path, index=False)
+    a = analyze(Threshold(), path, smoothing=1)
+    assert [(e.start, e.end, e.peak_score) for e in a.episodes] == [(1, 4, 1.0)]
+
+
+def test_long_recordings_are_drawn_as_envelope():
+    segments = segment_signal(np.sin(np.arange(178 * 600) / 5.0))  # 10 minutes
+    fig = plot_recording(segments, [0] * 600, [0.0] * 600)
+    eeg = fig.axes[0]
+    assert not eeg.lines  # no full-resolution line
+    assert eeg.collections and len(eeg.collections[0].get_paths()[0].vertices) <= 2 * MAX_POINTS

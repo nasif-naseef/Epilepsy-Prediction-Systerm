@@ -1,4 +1,4 @@
-"""Smoke tests for the Tkinter GUI. Skipped without Tk or a display.
+"""Tests that drive the real Tkinter GUI. Skipped without Tk or a display.
 
 On a headless machine run them under a virtual display: ``xvfb-run python -m pytest``.
 """
@@ -7,6 +7,7 @@ import os
 import shutil
 import time
 
+import pandas as pd
 import pytest
 
 tk = pytest.importorskip("tkinter")
@@ -16,114 +17,196 @@ if os.name != "nt" and not os.environ.get("DISPLAY"):
 import main  # noqa: E402
 from seizure.training import model_path  # noqa: E402
 
+EXAMPLE = "Input/Continuous_example.csv"
+
 
 @pytest.fixture
 def app(monkeypatch):
-    root = tk.Tk()
     shown = []
-    info = lambda title, msg: shown.append((title, msg))  # noqa: E731
-    error = lambda title, msg: shown.append(("ERROR " + title, msg))  # noqa: E731
-    monkeypatch.setattr(main.messagebox, "showinfo", info)
-    monkeypatch.setattr(main.messagebox, "showerror", error)
+
+    def record(kind):
+        return lambda title, message: shown.append((kind, title, message))
+
+    for kind in ("showinfo", "showwarning", "showerror"):
+        monkeypatch.setattr(main.messagebox, kind, record(kind))
+    root = tk.Tk()
     application = main.App(root)
     application.shown = shown
+    wait(application)
     yield application
     root.destroy()
 
 
-def toplevels(app):
-    return [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
-
-
-def labels(widget):
-    found = []
-    for child in widget.winfo_children():
-        if isinstance(child, tk.Label):
-            found.append(child.cget("text"))
-        found += labels(child)
-    return found
+def wait(app, timeout=60):
+    """Process Tk events until background work has finished."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.root.update()
+        if not app.busy and not app._settings_after:
+            app.root.update()
+            return
+        time.sleep(0.02)
+    raise TimeoutError("GUI stayed busy")
 
 
 def choose(monkeypatch, path):
     monkeypatch.setattr(main.filedialog, "askopenfilename", lambda **_: str(path))
 
 
-def test_starts_without_model(app):
-    assert app.predict_button.cget("state") == "disabled"
-    assert "No model" in app.status.cget("text")
+def save_as(monkeypatch, path):
+    monkeypatch.setattr(main.filedialog, "asksaveasfilename", lambda **_: str(path))
 
 
-def test_load_model_and_classify_continuous_recording(app, monkeypatch):
-    choose(monkeypatch, model_path("gb"))
-    app.choose_model()
-    assert app.predict_button.cget("state") == "normal"
-    assert app.shown[-1][0] == "Model loaded" and "sensitivity" in app.shown[-1][1]
-
-    choose(monkeypatch, "Input/Continuous_example.csv")
-    app.predict_file()
-    result = toplevels(app)[-1]
-    text = " ".join(labels(result))
-    assert "0:23-0:46" in text and "Gradient Boosting" in text
+def errors(app):
+    return [title for kind, title, _ in app.shown if kind == "showerror"]
 
 
-def test_classify_segment_file(app, monkeypatch):
-    choose(monkeypatch, model_path("ensemble"))
-    app.choose_model()
+def test_starts_with_default_model_and_empty_state(app):
+    assert app.model is not None and app.model_id == "gb"
+    assert app.metric_values["f1"].cget("text").endswith("%")
+    assert app.train_button.cget("text") == "Retrain"
+    assert app.empty.winfo_ismapped() and not app.view.winfo_ismapped()
+
+
+def test_example_shows_verdict_stats_chart_and_episodes(app):
+    app.open_example()
+    wait(app)
+    assert app.view.winfo_ismapped()
+    assert app.verdict.cget("text") == "Seizure-like activity detected"
+    assert app.stat_values["duration"].cget("text") == "1:09"
+    assert app.stat_values["episodes"].cget("text") == "1"
+    rows = [app.table.item(i, "values") for i in app.table.get_children()]
+    assert [r[1:3] for r in rows] == [("0:23", "0:46")]
+    assert len(app.figure.axes) == 2
+
+
+def test_selecting_an_episode_zooms_and_show_all_resets(app):
+    app.open_example()
+    wait(app)
+    app.table.selection_set("0")
+    app.root.update()
+    start, end = app.figure.axes[0].get_xlim()
+    assert 15 < start < 23 and 46 < end < 55
+    app.show_all()
+    assert app.figure.axes[0].get_xlim() == (0, 69)
+
+
+def test_segment_file_and_clear_verdict(app, monkeypatch):
+    app.sampling_rate.set("256")  # ignored for segment files
     choose(monkeypatch, "Input/Patient2.csv")
-    app.predict_file()
-    assert "No seizure-like activity" in " ".join(labels(toplevels(app)[-1]))
+    app.open_recording()
+    wait(app)
+    assert app.verdict.cget("text") == "No seizure-like activity detected"
+    assert "separate segment" in app.file_info.cget("text")
+    assert not errors(app)
 
 
-def test_bad_inputs_show_errors(app, monkeypatch, tmp_path):
-    bad_model = tmp_path / "bad.joblib"
-    bad_model.write_text("not a model")
-    choose(monkeypatch, bad_model)
-    app.choose_model()
-    assert app.shown[-1][0].startswith("ERROR")
+def test_switching_model_reanalyses(app):
+    app.open_example()
+    wait(app)
+    app.model_choice.set(main.MODELS["mv"].label)
+    app._on_model_choice()
+    wait(app)
+    assert app.model_id == "mv"
+    assert "Majority Voting [SVM, LR, DT]" in app.verdict_detail.cget("text")
 
+
+def test_settings_change_reanalyses(app):
+    app.open_example()
+    wait(app)
+    first = app.analysis
+    app.smoothing.set("1")
+    app._settings_changed()
+    wait(app)
+    assert app.analysis is not first and app.analysis.smoothing == 1
+
+
+def test_untrained_model_offers_training(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "model_path", lambda model_id: tmp_path / f"{model_id}.joblib")
+    app.select_model("rf")
+    wait(app)
+    assert app.model is None
+    assert app.train_button.cget("text") == "Train"
+    assert "Not trained" in app.model_state.cget("text")
+    app.open_example()
+    wait(app)
+    assert "Train or load a model" in app.file_info.cget("text")
+
+
+def test_training_runs_in_background(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "model_path", lambda model_id: tmp_path / f"{model_id}.joblib")
+
+    def fake_train(model_id, log=print):
+        log("Training…")
+        time.sleep(0.2)
+        shutil.copy(model_path(model_id), tmp_path / f"{model_id}.joblib")
+
+    monkeypatch.setattr(main, "train", fake_train)
+    app.select_model("gb")
+    wait(app)
+    assert app.model is None
+    app.start_training()
+    app.root.update()
+    assert app.training and app.progress.winfo_ismapped()
+    assert "disabled" in app.train_button.state()
+    wait(app)
+    assert not app.training and not app.progress.winfo_ismapped()
+    assert app.model is not None and app.train_button.cget("text") == "Retrain"
+
+
+def test_load_model_file(app, monkeypatch):
     choose(monkeypatch, model_path("rf"))
-    app.choose_model()
+    app.load_model_file()
+    wait(app)
+    assert app.model_choice.get() == "File: rf.joblib"
+    assert "File: rf.joblib" in app.model_box.cget("values")
+    assert "disabled" in app.train_button.state()  # only built-in models can be retrained
+
+
+def test_exports(app, monkeypatch, tmp_path):
+    app.export_csv()  # nothing yet: no dialog, no crash
+    app.open_example()
+    wait(app)
+    save_as(monkeypatch, tmp_path / "results.csv")
+    app.export_csv()
+    table = pd.read_csv(tmp_path / "results.csv")
+    assert list(table.columns) == ["start_s", "end_s", "seizure", "score"]
+    assert len(table) == 69 and table.seizure.sum() == 23
+    save_as(monkeypatch, tmp_path / "chart.png")
+    app.save_chart()
+    assert (tmp_path / "chart.png").stat().st_size > 10_000
+
+
+def test_errors_are_reported(app, monkeypatch, tmp_path):
     choose(monkeypatch, "README.md")
-    app.predict_file()
-    assert app.shown[-1][0] == "ERROR Could not classify record"
+    app.open_recording()
+    wait(app)
+    assert errors(app) == ["Could not analyse recording"]
 
     app.sampling_rate.set("abc")
-    choose(monkeypatch, "Input/Continuous_example.csv")
-    app.predict_file()
-    assert app.shown[-1][0] == "ERROR Could not classify record"
+    app.open_example()  # resets the rate to 178, so this works
+    wait(app)
+    app.sampling_rate.set("-5")
+    app.reanalyze()
+    assert errors(app)[-1] == "Invalid sampling rate"
+
+    bad = tmp_path / "bad.joblib"
+    bad.write_text("not a model")
+    choose(monkeypatch, bad)
+    app.load_model_file()
+    wait(app)
+    assert errors(app)[-1] == "Could not load model"
 
 
-def test_cancelled_dialogs_do_nothing(app, monkeypatch):
+def test_cancelled_dialogs_change_nothing(app, monkeypatch):
     choose(monkeypatch, "")
-    app.choose_model()
-    assert app.model is None and not app.shown
+    app.open_recording()
+    app.load_model_file()
+    wait(app)
+    assert app.recording is None and app.model_id == "gb" and not app.shown
 
 
-def test_training_window_and_background_training(app, monkeypatch, tmp_path):
-    app.open_training()
-    window = toplevels(app)[-1]
-    buttons = [w.cget("text") for w in window.winfo_children() if isinstance(w, tk.Button)]
-    assert "Gradient Boosting" in buttons and "Close" in buttons
-
-    # Train into a temporary folder so the committed models stay untouched.
-    shutil.copy(model_path("gb"), tmp_path / "gb.joblib")
-    monkeypatch.setattr(main, "train", _fake_train(tmp_path))
-    app.start_training("gb")
-    deadline = time.monotonic() + 30
-    while app.busy and time.monotonic() < deadline:
-        app.root.update()
-        time.sleep(0.05)
-    assert not app.busy
-    assert app.shown[-1][0] == "Training done"
-    assert app.predict_button.cget("state") == "normal"
-
-
-def _fake_train(model_dir):
-    from seizure.training import load_model_info
-
-    def train(model_id, log=print):
-        log("training...")
-        info = load_model_info(model_dir / f"{model_id}.joblib")
-        return info["model"], info["metrics"], model_dir / f"{model_id}.joblib"
-
-    return train
+def test_help_and_about(app):
+    app.show_help()
+    app.show_about()
+    assert [title for _, title, _ in app.shown] == ["Reading the results", "About"]

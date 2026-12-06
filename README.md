@@ -9,7 +9,7 @@ on a Raspberry Pi.
 > activity in EEG as it is recorded; it does not forecast future seizures and
 > must not be used for diagnosis or treatment decisions.
 
-![Result window: a 69-second recording with the seizure section shaded](docs/screenshots/gui_result.png)
+![Main window: a 69-second recording with one seizure-like episode detected](docs/screenshots/gui_result.png)
 
 ## Setup
 
@@ -23,17 +23,28 @@ pip install -e ".[test]"        # or: pip install -r requirements.txt
 
 ### GUI
 
-`python main.py`
+`python main.py` opens a single window:
 
-1. **Train Model** (pick a method) or **Choose Trained Model** (load a `.joblib` file from
-   `Classifier/`; its saved scores are shown).
-2. For a single-column recording, set its sampling rate.
-3. **Select Patient Record**: pick a CSV from `Input/`. Every second is classified, and a chart
-   shows the EEG with seizure seconds shaded and the model's seizure score per second.
+1. **Model** (left, top): pick a model. Its scores on held-out recordings are
+   shown. Untrained models can be trained in the background, with a progress
+   indicator; **Load model file…** opens other saved models.
+2. **Recording** (left, bottom): **Open recording…** (Ctrl+O) or **Try the
+   example recording**. For single-column recordings, set the sampling rate
+   and smoothing; changing either re-runs the analysis.
+3. **Results** (right): a verdict banner, duration and seizure-time totals,
+   and an interactive chart: EEG with seizure-like seconds shaded, the score
+   per second below it, and zoom and pan in the toolbar. The **episode table**
+   lists each seizure-like episode with its start, end, duration and scores;
+   click one to zoom the chart to it.
 
-| Main window | Training |
-|---|---|
-| ![Main window](docs/screenshots/gui_main.png) | ![Training window](docs/screenshots/gui_training.png) |
+Export per-second results with **Export CSV…** (Ctrl+E), or save the chart
+with Ctrl+S. **Help → Reading the results** explains the scores. Analysis
+runs in the background, so long recordings don't freeze the window: an hour
+of EEG takes about a second.
+
+| Before opening a recording | Episode selected (chart zoomed) | No seizure-like activity |
+|---|---|---|
+| ![Empty state](docs/screenshots/gui_empty.png) | ![Zoomed to an episode](docs/screenshots/gui_zoom.png) | ![Clear result](docs/screenshots/gui_clear.png) |
 
 ### Command line
 
@@ -175,7 +186,7 @@ GitHub Actions runs lint and the full test suite, GUI included, on every push.
 
 ```
 main.py            Tkinter GUI
-seizure/           data, features, models, training, prediction, charts, report, live monitor, CLI
+seizure/           data, features, models, training, prediction, analysis, charts, report, monitor, CLI
 tests/             pytest suite (test_gui.py drives the real GUI)
 Classifier/        trained models (.joblib)
 Input/             example patient records
