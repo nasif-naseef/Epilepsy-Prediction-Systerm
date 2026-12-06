@@ -1,7 +1,7 @@
 """The classifiers the app can train, keyed by a short id."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin
@@ -30,27 +30,31 @@ def with_features(classifier):
 
 def make_adaboost():
     stump = DecisionTreeClassifier(max_depth=1, random_state=RANDOM_STATE)
-    return with_features(AdaBoostClassifier(
-        estimator=stump, n_estimators=100, learning_rate=0.1, random_state=RANDOM_STATE))
+    return with_features(
+        AdaBoostClassifier(estimator=stump, n_estimators=100, learning_rate=0.1, random_state=RANDOM_STATE)
+    )
 
 
 def make_bagging():
     svc = Pipeline([("scale", StandardScaler()), ("svc", SVC(kernel="rbf", random_state=RANDOM_STATE))])
-    return with_features(BaggingClassifier(
-        estimator=svc,
-        n_estimators=10,
-        max_samples=0.5,
-        max_features=0.5,
-        bootstrap=True,
-        bootstrap_features=True,
-        n_jobs=-1,
-        random_state=RANDOM_STATE,
-    ))
+    return with_features(
+        BaggingClassifier(
+            estimator=svc,
+            n_estimators=10,
+            max_samples=0.5,
+            max_features=0.5,
+            bootstrap=True,
+            bootstrap_features=True,
+            n_jobs=-1,
+            random_state=RANDOM_STATE,
+        )
+    )
 
 
 def make_random_forest():
-    return with_features(RandomForestClassifier(
-        n_estimators=300, max_features="sqrt", n_jobs=-1, random_state=RANDOM_STATE))
+    return with_features(
+        RandomForestClassifier(n_estimators=300, max_features="sqrt", n_jobs=-1, random_state=RANDOM_STATE)
+    )
 
 
 def make_gradient_boosting():
@@ -60,10 +64,12 @@ def make_gradient_boosting():
 def make_majority_voting():
     """Hard (majority) vote of an SVM, logistic regression and a decision tree."""
     svm = Pipeline([("scale", StandardScaler()), ("svc", SVC(kernel="rbf", gamma="auto"))])
-    lr = Pipeline([
-        ("scale", StandardScaler()),
-        ("lr", LogisticRegression(solver="liblinear", random_state=RANDOM_STATE)),
-    ])
+    lr = Pipeline(
+        [
+            ("scale", StandardScaler()),
+            ("lr", LogisticRegression(solver="liblinear", random_state=RANDOM_STATE)),
+        ]
+    )
     dt = DecisionTreeClassifier(random_state=RANDOM_STATE)
     return with_features(VotingClassifier([("svm", svm), ("lr", lr), ("dt", dt)], voting="hard"))
 

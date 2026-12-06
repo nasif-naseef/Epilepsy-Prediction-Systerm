@@ -1,3 +1,5 @@
+import io
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -8,9 +10,9 @@ from seizure import (
     load_patient_csv,
     plot_recording,
     predict,
+    segment_signal,
     seizure_intervals,
     seizure_scores,
-    segment_signal,
     train,
     train_test_split_by_recording,
 )
@@ -18,6 +20,9 @@ from seizure.__main__ import main as cli
 from seizure.data import FEATURE_COLUMNS
 from seizure.features import EEGFeatures
 from seizure.models import PrefitMajorityVote
+from seizure.monitor import Monitor, read_samples, run
+from seizure.predict import smooth
+from seizure.report import build_report
 from seizure.training import cross_validate, load_model, load_model_info, model_path
 
 INPUT_FILES = ["Patient1.csv", "Patient2.csv", "Patient3.csv", "Patient4.csv"]
@@ -88,7 +93,8 @@ def test_load_patient_csv_rejects_wrong_width(tmp_path):
 def test_load_patient_csv_ignores_extra_columns(tmp_path):
     path = tmp_path / "extra.csv"
     pd.DataFrame([["X1.V1.1", *range(178), 4]], columns=["Unnamed", *FEATURE_COLUMNS, "y"]).to_csv(
-        path, index=False)
+        path, index=False
+    )
     assert list(load_patient_csv(path).columns) == FEATURE_COLUMNS
 
 
@@ -100,9 +106,12 @@ def test_prefit_majority_vote():
         def predict(self, X):
             return np.full(len(X), self.v)
 
-    X = np.zeros((3, 2))
-    assert list(PrefitMajorityVote([("a", Const(1)), ("b", Const(1)), ("c", Const(0))]).predict(X)) == [1, 1, 1]
-    assert list(PrefitMajorityVote([("a", Const(0)), ("b", Const(1)), ("c", Const(0))]).predict(X)) == [0, 0, 0]
+    def vote(*values):
+        members = [(str(i), Const(v)) for i, v in enumerate(values)]
+        return list(PrefitMajorityVote(members).predict(np.zeros((3, 2))))
+
+    assert vote(1, 1, 0) == [1, 1, 1]
+    assert vote(0, 1, 0) == [0, 0, 0]
 
 
 @pytest.mark.parametrize("model_id", ["ada", "rf", "mv", "gb"])
@@ -147,6 +156,7 @@ def test_cli_evaluate(small_dataset, capsys):
 
 
 # Continuous recordings, validation and scores ------------------------------
+
 
 @pytest.mark.parametrize("header", [True, False])
 def test_single_column_signal_is_segmented(tmp_path, header):
@@ -202,8 +212,16 @@ def test_plot_recording():
 def test_cli_predict_continuous(small_dataset, tmp_path, capsys):
     train("rf", small_dataset, tmp_path, log=lambda _: None)
     png = tmp_path / "chart.png"
-    code = cli(["predict", "Input/Continuous_example.csv", "--model",
-                str(model_path("rf", tmp_path)), "--plot", str(png)])
+    code = cli(
+        [
+            "predict",
+            "Input/Continuous_example.csv",
+            "--model",
+            str(model_path("rf", tmp_path)),
+            "--plot",
+            str(png),
+        ]
+    )
     out = capsys.readouterr().out
     assert code == 0 and "of 69 one-second segments" in out and png.exists()
 
@@ -211,3 +229,80 @@ def test_cli_predict_continuous(small_dataset, tmp_path, capsys):
 def test_cli_predict_unreadable_file(capsys):
     assert cli(["predict", "README.md", "--model", "Classifier/rf.joblib"]) == 1
     assert "Cannot read" in capsys.readouterr().err
+
+
+# Smoothing, live monitoring and the evaluation report ---------------------
+
+
+class Threshold:
+    """Stand-in model: seizure when a segment's first sample is above 0."""
+
+    def predict(self, X):
+        return (np.asarray(X)[:, 0] > 0).astype(int)
+
+    def predict_proba(self, X):
+        p = self.predict(X).astype(float)
+        return np.column_stack([1 - p, p])
+
+
+def test_smooth_removes_isolated_seconds():
+    assert smooth([0, 1, 0, 0, 1, 1, 1, 0, 1, 0]) == [0, 0, 0, 0, 1, 1, 1, 1, 0, 0]
+    assert smooth([0, 1, 0], 1) == [0, 1, 0]
+    with pytest.raises(ValueError, match="odd"):
+        smooth([0, 1], 2)
+
+
+def test_predict_smooths_only_continuous_signals():
+    seconds = [-1, 1, -1, -1, 1, 1, 1, -1]
+    continuous = segment_signal(np.repeat(seconds, 178).astype(float))
+    assert predict(Threshold(), continuous) == [0, 0, 0, 0, 1, 1, 1, 0]
+    assert predict(Threshold(), continuous, smoothing=1) == [0, 1, 0, 0, 1, 1, 1, 0]
+    separate = pd.DataFrame(continuous.to_numpy(), columns=FEATURE_COLUMNS)
+    assert predict(Threshold(), separate) == [0, 1, 0, 0, 1, 1, 1, 0]
+
+
+def test_monitor_reports_state_changes_with_trailing_majority():
+    monitor = Monitor(Threshold(), smoothing=3)
+    signal = np.repeat([-1, -1, 1, 1, 1, -1, -1, -1], 178).astype(float)
+    events = []
+    for chunk in np.array_split(signal, 13):  # arbitrary chunk sizes
+        events += monitor.feed(chunk)
+    assert [e.second for e in events] == list(range(8))
+    assert [e.seizure for e in events] == [False, False, False, True, True, True, False, False]
+    assert [e.second for e in events if e.changed] == [3, 6]
+
+
+def test_monitor_resamples():
+    monitor = Monitor(Threshold(), sampling_rate=256, smoothing=1)
+    events = monitor.feed(np.ones(256 * 2))
+    assert len(events) == 2 and all(e.seizure for e in events)
+
+
+def test_read_samples_skips_header_and_splits_commas():
+    assert list(read_samples(["eeg\n", "1\n", "2,3\n", "\n"])) == [1.0, 2.0, 3.0]
+    with pytest.raises(ValueError, match="Line 3"):
+        list(read_samples(["1\n", "2\n", "x\n"]))
+
+
+def test_run_prints_alerts_and_calls_back():
+    lines = [f"{v}\n" for v in np.repeat([-1, 1, 1, 1, -1, -1], 178)]
+    out, changes = io.StringIO(), []
+    seconds = run(Threshold(), lines, smoothing=1, on_change=changes.append, out=out)
+    assert seconds == 6 and changes == [True, False]
+    assert "[0:02] ALERT" in out.getvalue() and "[0:05] seizure-like activity ended" in out.getvalue()
+
+
+def test_cli_monitor(capsys):
+    assert cli(["monitor", "--source", "Input/Continuous_example.csv"]) == 0
+    out = capsys.readouterr().out
+    assert "ALERT" in out and "ended" in out
+
+
+def test_build_report(small_dataset, tmp_path):
+    path = build_report(
+        tmp_path / "rep", ["rf", "ada"], focus="rf", dataset=small_dataset, n_splits=3, log=lambda _: None
+    )
+    text = path.read_text()
+    assert "| Random Forest |" in text and "Amplitude scale" in text
+    for png in ("curves", "confusion", "importance", "robustness"):
+        assert (tmp_path / "rep" / f"{png}.png").exists()

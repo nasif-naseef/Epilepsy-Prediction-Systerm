@@ -1,12 +1,15 @@
 # Epilepsy-Prediction-System
 
-Classifies one-second, single-channel EEG segments as **seizure** or
-**non-seizure** using ensemble machine-learning models, with a desktop GUI and
-optional status LEDs on a Raspberry Pi.
+Detects seizure-like activity in single-channel EEG, one second at a time,
+using ensemble machine-learning models. It works on recorded files or a live
+stream, through a desktop GUI or the command line, and can drive status LEDs
+on a Raspberry Pi.
 
 > **Research prototype, not a medical device.** It detects seizure-like
-> activity in segments that are already recorded; it does not forecast future
-> seizures and must not be used for diagnosis or treatment decisions.
+> activity in EEG as it is recorded; it does not forecast future seizures and
+> must not be used for diagnosis or treatment decisions.
+
+![Result window: a 69-second recording with the seizure section shaded](docs/screenshots/gui_result.png)
 
 ## Setup
 
@@ -18,18 +21,27 @@ pip install -e ".[test]"        # or: pip install -r requirements.txt
 
 ## Use
 
-**GUI:** `python main.py`
+### GUI
 
-1. **Train Model** (pick a method) or **Choose Trained Model** (load a `.joblib` file from `Classifier/`; its saved scores are shown).
+`python main.py`
+
+1. **Train Model** (pick a method) or **Choose Trained Model** (load a `.joblib` file from
+   `Classifier/`; its saved scores are shown).
 2. For a single-column recording, set its sampling rate.
-3. **Select Patient Record**: pick a CSV from `Input/`. Every second is classified, and a chart shows
-   the EEG with seizure seconds shaded and the model's seizure score per second.
+3. **Select Patient Record**: pick a CSV from `Input/`. Every second is classified, and a chart
+   shows the EEG with seizure seconds shaded and the model's seizure score per second.
 
-**Command line:**
+| Main window | Training |
+|---|---|
+| ![Main window](docs/screenshots/gui_main.png) | ![Training window](docs/screenshots/gui_training.png) |
+
+### Command line
 
 ```bash
-python -m seizure train rf                                 # rf, gb, mv, bag, ada, ensemble
-python -m seizure evaluate rf                              # 5-fold cross-validation, saves nothing
+python -m seizure train rf                 # train and save: rf, gb, mv, bag, ada, ensemble
+python -m seizure evaluate rf              # 5-fold cross-validation, saves nothing
+python -m seizure report                   # charts + reports/report.md comparing all models
+
 python -m seizure predict Input/Patient1.csv --model ensemble
 python -m seizure predict Input/Continuous_example.csv --model gb --plot chart.png
 python -m seizure predict my_recording.csv --sampling-rate 256    # resampled to 178 Hz
@@ -40,33 +52,63 @@ Predictions report seizure intervals as m:ss–m:ss with a 0–1 score: the
 model's probability, or the share of member models voting "seizure" for the
 majority-vote models. `--all` lists every second.
 
-**Tests:** `python -m pytest`
+**Smoothing.** For continuous recordings each second's result is the majority
+over a 3-second window around it (`--smoothing 1` turns this off; files of
+separate segments are never smoothed). In cross-validation over joined
+held-out recordings this cut false alarm episodes by about 40% and slightly
+raised both sensitivity and specificity. It also hides seizure activity
+lasting less than 2 seconds.
+
+### Live monitoring
+
+`monitor` reads samples as they arrive, one per line (or comma-separated),
+from standard input or a file, and reports when seizure-like activity starts
+and ends:
+
+```bash
+my_eeg_reader | python -m seizure monitor --sampling-rate 256 --leds
+python -m seizure monitor --source Input/Continuous_example.csv --realtime
+```
+
+```
+[0:25] ALERT: seizure-like activity started (score 1.00)
+[0:48] seizure-like activity ended
+```
+
+Live smoothing can only look back (a majority of the last 3 seconds), so
+alerts come about 2 seconds after onset: 1 second to complete the window, plus
+1 second of smoothing. `--verbose` prints every second, and `--leds` drives
+the Raspberry Pi LEDs.
 
 ## Models
 
-Every model works on 20 signal features per segment (amplitude statistics,
-line length, Hjorth mobility, zero crossings, and absolute and relative power
-in the delta to gamma bands; see `seizure/features.py`), not on the raw
-samples. Scores come from 5-fold cross-validation by recording
-(`python -m seizure evaluate <id>`), shown as mean ± standard deviation across folds:
+Every model works on 20 signal features per segment, not on the raw samples:
+amplitude statistics, line length, Hjorth mobility, zero crossings, and
+absolute and relative power in the delta to gamma bands (`seizure/features.py`).
+Scores come from 5-fold cross-validation by recording
+(`python -m seizure evaluate <id>`), as mean ± standard deviation across folds:
 
 | id | Model | Accuracy | Sensitivity | Specificity | F1 |
 |----|-------|---------:|------------:|------------:|---:|
-| `rf` | Random Forest (300 trees) | 98.3% ± 0.6 | 95.8% ± 3.8 | 99.0% ± 0.2 | 95.8% ± 1.6 |
-| `gb` | Gradient Boosting | 98.3% ± 0.4 | 96.0% ± 3.5 | 98.8% ± 0.4 | 95.6% ± 1.2 |
-| `mv` | Majority vote of SVM, logistic regression, decision tree | 98.1% ± 0.4 | 96.0% ± 2.6 | 98.7% ± 0.5 | 95.4% ± 1.1 |
-| `ensemble` | Majority vote of `ada`, `bag`, `rf` | 97.9% ± 0.4 | 96.8% ± 3.5 | 98.1% ± 0.5 | 94.8% ± 1.1 |
-| `bag` | Bagging of RBF-SVMs | 97.8% ± 0.4 | 96.7% ± 3.2 | 98.1% ± 0.5 | 94.7% ± 1.2 |
-| `ada` | AdaBoost on decision stumps | 96.0% ± 0.5 | 97.5% ± 2.9 | 95.6% ± 1.2 | 90.7% ± 1.0 |
+| `gb` | Gradient Boosting | 98.4% ± 0.6 | 96.3% ± 3.0 | 98.9% ± 0.7 | 95.9% ± 1.4 |
+| `rf` | Random Forest (300 trees) | 98.2% ± 0.6 | 95.0% ± 2.9 | 99.0% ± 0.5 | 95.5% ± 1.6 |
+| `ensemble` | Majority vote of `ada`, `bag`, `rf` | 98.1% ± 0.4 | 96.5% ± 2.9 | 98.5% ± 0.5 | 95.4% ± 1.0 |
+| `mv` | Majority vote of SVM, logistic regression, decision tree | 98.1% ± 0.6 | 95.5% ± 2.6 | 98.8% ± 0.6 | 95.3% ± 1.5 |
+| `bag` | Bagging of RBF-SVMs | 98.1% ± 0.5 | 96.5% ± 2.7 | 98.5% ± 0.5 | 95.2% ± 1.3 |
+| `ada` | AdaBoost on decision stumps | 96.8% ± 0.3 | 96.8% ± 3.1 | 96.8% ± 0.9 | 92.4% ± 0.5 |
 
-Sensitivity is the share of seizure segments detected, and specificity is the
-share of non-seizure segments correctly cleared. Under the same test, the
-earlier raw-sample models scored F1 81.0% (AdaBoost), 92.7% (Random Forest)
-and 85.5% (Majority Voting); AdaBoost missed 28% of seizures.
+Sensitivity is the share of seizure seconds detected, and specificity is the
+share of non-seizure seconds correctly cleared. These scores are per second,
+without smoothing. Under the same test, the earlier raw-sample models scored
+F1 81.0% (AdaBoost), 92.7% (Random Forest) and 85.5% (Majority Voting).
 
 `python -m seizure train <id>` trains on three quarters of the recordings and
 saves the model together with its scores on the remaining quarter. The GUI
 shows those scores when you load a saved model.
+
+**[Evaluation report](reports/report.md)** (`python -m seizure report`):
+ROC and precision-recall curves, confusion matrices, feature importance and
+robustness checks.
 
 ### How models are evaluated
 
@@ -77,6 +119,24 @@ each fold has the same share of seizure recordings. The minority (seizure)
 class is oversampled in the **training data only**. Earlier versions
 oversampled before splitting and reported accuracy on the training data. That
 showed 100%, which said nothing about performance on new patients.
+
+### Robustness to other equipment
+
+Different EEG amplifiers record at different gains. Models trained only on
+this dataset leaned on absolute amplitude: when held-out recordings were
+twice as loud, specificity fell from 99% to 83%. Training now adds copies of
+each segment rescaled by random factors between ×0.5 and ×2. This keeps the
+scores above and makes the models depend more on signal shape (Gradient
+Boosting, held-out recordings):
+
+| Amplitude | ×0.25 | ×0.5 | ×1 | ×2 | ×4 |
+|---|---:|---:|---:|---:|---:|
+| Sensitivity (before → now) | 50% → 80% | 89% → 97% | 100% | 100% | 100% |
+| Specificity (before → now) | 100% | 100% | 99% | 83% → 94% | 41% → 63% |
+
+Beyond about ×2, or with heavy noise, scores still fall (see the report).
+Before using the models on another system, check them on data recorded with
+it, and retrain if needed.
 
 ## Input format
 
@@ -93,11 +153,8 @@ Two CSV layouts are accepted:
   recordings the saved models were not trained on.
 
 Files with missing, non-numeric or infinite values are rejected with the
-position of the first bad value.
-
-The models were trained on this one dataset, recorded with one setup. On
-EEG from other equipment, montages or amplitude scales they may be
-unreliable, and a wrong sampling rate shifts every timestamp.
+position of the first bad value. A wrong sampling rate shifts every timestamp
+and makes results unreliable.
 
 ## Dataset
 
@@ -106,17 +163,28 @@ Recognition* dataset, derived from Andrzejak et al. (2001), *Physical Review E*
 64, 061907. Label 1 is seizure activity; labels 2–5 are non-seizure classes and
 are merged into one class here.
 
-## Project layout
+## Development
+
+```bash
+python -m pytest              # all tests; GUI tests are skipped without Tk or a display
+xvfb-run -a python -m pytest  # include the GUI tests on a headless machine
+ruff check . && ruff format --check .
+```
+
+GitHub Actions runs lint and the full test suite, GUI included, on every push.
 
 ```
 main.py            Tkinter GUI
-seizure/           data loading, features, models, training, prediction, charts, CLI
-tests/             pytest suite (also run by GitHub Actions)
+seizure/           data, features, models, training, prediction, charts, report, live monitor, CLI
+tests/             pytest suite (test_gui.py drives the real GUI)
 Classifier/        trained models (.joblib)
 Input/             example patient records
+reports/           evaluation report generated by `python -m seizure report`
+docs/screenshots/  GUI screenshots
 ```
 
 ## Raspberry Pi LEDs
 
-If `RPi.GPIO` is installed, the GUI lights a red LED on GPIO 24 when a record
-contains seizure activity and a green LED on GPIO 23 otherwise.
+If `RPi.GPIO` is installed, the GUI and `monitor --leds` light a red LED on
+GPIO 24 for seizure-like activity and a green LED on GPIO 23 otherwise (BCM
+numbering, each LED through a resistor to ground).

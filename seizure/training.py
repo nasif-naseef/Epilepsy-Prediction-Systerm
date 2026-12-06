@@ -6,6 +6,7 @@ from pathlib import Path
 
 import joblib
 import numpy as np
+import pandas as pd
 import sklearn
 from imblearn.over_sampling import RandomOverSampler
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
@@ -29,13 +30,17 @@ def model_path(model_id, model_dir=MODEL_DIR):
 def save_model(model, model_id, metrics=None, model_dir=MODEL_DIR):
     path = model_path(model_id, model_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump({
-        "model_id": model_id,
-        "model": model,
-        "metrics": metrics or {},
-        "sklearn_version": sklearn.__version__,
-        "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }, path, compress=3)
+    joblib.dump(
+        {
+            "model_id": model_id,
+            "model": model,
+            "metrics": metrics or {},
+            "sklearn_version": sklearn.__version__,
+            "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        },
+        path,
+        compress=3,
+    )
     return path
 
 
@@ -65,7 +70,11 @@ def load_model(path):
 
 def evaluate(model, X, y):
     """Scores on held-out data. Sensitivity is the share of seizures caught."""
-    y_pred = model.predict(X)
+    return score_predictions(y, model.predict(X))
+
+
+def score_predictions(y, y_pred):
+    """Accuracy, sensitivity, specificity and F1 of 0/1 predictions."""
     tn, fp, fn, tp = confusion_matrix(y, y_pred, labels=[0, 1]).ravel()
     return {
         "accuracy": accuracy_score(y, y_pred),
@@ -75,14 +84,33 @@ def evaluate(model, X, y):
     }
 
 
-def fit_balanced(model, X, y):
-    """Fit on a class-balanced copy of the training data.
+def augment_amplitude(X, y, copies=2, low=0.5, high=2.0, random_state=RANDOM_STATE):
+    """Append ``copies`` of the data, each segment rescaled by a random factor.
 
-    Oversampling is applied to training data only, so evaluation data keeps
-    the real class mix and never contains copies of training rows.
+    Factors are log-uniform in ``[low, high]``. Different EEG equipment
+    records at different gains; without this, doubling the amplitude of
+    held-out recordings dropped Gradient Boosting's specificity from 99% to
+    83%. With it, the same test keeps 94%, and cross-validated scores at the
+    original amplitude stay the same or rise slightly.
+    """
+    rng = np.random.default_rng(random_state)
+    Xs, ys = [X], [y]
+    for _ in range(copies):
+        factors = np.exp(rng.uniform(np.log(low), np.log(high), len(X)))
+        Xs.append(X.mul(factors, axis=0))
+        ys.append(y)
+    return pd.concat(Xs, ignore_index=True), pd.concat(ys, ignore_index=True)
+
+
+def fit_balanced(model, X, y):
+    """Fit on a class-balanced, amplitude-augmented copy of the training data.
+
+    Oversampling and augmentation are applied to training data only, so
+    evaluation data keeps the real class mix and never contains copies of
+    training rows.
     """
     X_bal, y_bal = RandomOverSampler(random_state=RANDOM_STATE).fit_resample(X, y)
-    return model.fit(X_bal, y_bal)
+    return model.fit(*augment_amplitude(X_bal, y_bal))
 
 
 def _fit_spec(model_id, X, y):
@@ -114,7 +142,7 @@ def train(model_id, dataset=DEFAULT_DATASET, model_dir=MODEL_DIR, log=print):
             members.append((member_id, load_model(path)[1]))
         model = PrefitMajorityVote(members).fit(X_train, y_train)
     else:
-        log(f"Training {spec.label} on {len(X_train)} segments...")
+        log(f"Training {spec.label} on {len(X_train)} segments (plus balanced, rescaled copies)...")
         model = fit_balanced(spec.build(), X_train, y_train)
 
     metrics = evaluate(model, X_test, y_test)
@@ -135,13 +163,12 @@ def cross_validate(model_id, dataset=DEFAULT_DATASET, n_splits=5, log=print):
         model = _fit_spec(model_id, X.iloc[tr], y.iloc[tr])
         scores.append(evaluate(model, X.iloc[te], y.iloc[te]))
         log(f"fold {i}/{n_splits}: " + format_metrics(scores[-1]))
-    summary = {k: (float(np.mean([s[k] for s in scores])), float(np.std([s[k] for s in scores])))
-               for k in scores[0]}
-    log(f"{MODELS[model_id].label}: " + ", ".join(
-        f"{k} {m:.1%} ± {s:.1%}" for k, (m, s) in summary.items()))
+    summary = {
+        k: (float(np.mean([s[k] for s in scores])), float(np.std([s[k] for s in scores]))) for k in scores[0]
+    }
+    log(f"{MODELS[model_id].label}: " + ", ".join(f"{k} {m:.1%} ± {s:.1%}" for k, (m, s) in summary.items()))
     return summary
 
 
 def format_metrics(metrics):
     return ", ".join(f"{name} {value:.1%}" for name, value in metrics.items())
-

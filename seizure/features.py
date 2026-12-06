@@ -33,9 +33,9 @@ class EEGFeatures(TransformerMixin, BaseEstimator):
     def transform(self, X):
         X = np.asarray(X, dtype=float)
         freqs, power = welch(X, fs=SAMPLING_RATE, nperseg=SAMPLING_RATE // 2, axis=1)
-        band_power = np.column_stack([
-            power[:, (freqs >= lo) & (freqs < hi)].sum(axis=1) for lo, hi in BANDS.values()
-        ])
+        band_power = np.column_stack(
+            [power[:, (freqs >= lo) & (freqs < hi)].sum(axis=1) for lo, hi in BANDS.values()]
+        )
         total_power = power.sum(axis=1, keepdims=True) + _EPS
 
         std = X.std(axis=1)
@@ -43,21 +43,31 @@ class EEGFeatures(TransformerMixin, BaseEstimator):
         centred = X - X.mean(axis=1, keepdims=True)
         zero_crossings = (np.diff(np.sign(centred), axis=1) != 0).sum(axis=1)
 
-        return np.column_stack([
-            std,
-            np.abs(X).max(axis=1),
-            np.ptp(X, axis=1),
-            skew(X, axis=1),
-            kurtosis(X, axis=1),
-            np.abs(diff).sum(axis=1),        # line length
-            diff.std(axis=1) / (std + _EPS),  # Hjorth mobility
-            zero_crossings,
-            np.log(band_power + _EPS),
-            band_power / total_power,
-        ])
+        return np.column_stack(
+            [
+                std,
+                np.abs(X).max(axis=1),
+                np.ptp(X, axis=1),
+                skew(X, axis=1),
+                kurtosis(X, axis=1),
+                np.abs(diff).sum(axis=1),  # line length
+                diff.std(axis=1) / (std + _EPS),  # Hjorth mobility
+                zero_crossings,
+                np.log(band_power + _EPS),
+                band_power / total_power,
+            ]
+        )
 
     def get_feature_names_out(self, input_features=None):
-        names = ["std", "max_abs", "peak_to_peak", "skew", "kurtosis",
-                 "line_length", "mobility", "zero_crossings"]
+        names = [
+            "std",
+            "max_abs",
+            "peak_to_peak",
+            "skew",
+            "kurtosis",
+            "line_length",
+            "mobility",
+            "zero_crossings",
+        ]
         names += [f"log_power_{b}" for b in BANDS] + [f"rel_power_{b}" for b in BANDS]
         return np.array(names, dtype=object)

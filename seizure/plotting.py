@@ -25,4 +25,3 @@ def plot_recording(segments, results, scores):
     score.set_xlim(0, len(results))
     fig.tight_layout()
     return fig
-
