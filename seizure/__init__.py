@@ -6,7 +6,16 @@ this package, so training and prediction behave the same everywhere.
 
 from .data import N_FEATURES, load_dataset, train_test_split_by_recording
 from .models import MODELS
-from .predict import load_patient_csv, predict
+from .predict import (
+    DISCLAIMER,
+    format_clock,
+    load_patient_csv,
+    predict,
+    seizure_intervals,
+    seizure_scores,
+    segment_signal,
+)
+from .plotting import plot_recording
 from .training import evaluate, load_model, save_model, train
 
 __all__ = [
@@ -16,6 +25,12 @@ __all__ = [
     "train_test_split_by_recording",
     "load_patient_csv",
     "predict",
+    "seizure_scores",
+    "seizure_intervals",
+    "DISCLAIMER",
+    "format_clock",
+    "plot_recording",
+    "segment_signal",
     "train",
     "evaluate",
     "save_model",

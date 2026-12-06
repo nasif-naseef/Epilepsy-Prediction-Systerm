@@ -1,34 +1,144 @@
 """Reading patient recordings and classifying them."""
 
+import math
+import warnings
+
+import numpy as np
 import pandas as pd
+from scipy.signal import resample_poly
 
 from .data import FEATURE_COLUMNS, N_FEATURES
+from .features import SAMPLING_RATE
+
+DISCLAIMER = "Research prototype: not a medical device. Do not use for diagnosis."
 
 
-def load_patient_csv(path):
-    """Read a CSV of EEG segments: one row per segment, 178 samples each.
+def load_patient_csv(path, sampling_rate=SAMPLING_RATE):
+    """Read EEG from a CSV and return one-second segments of 178 samples.
 
-    Columns named X1..X178 are used if present (extra columns such as
-    ``Unnamed`` or ``y`` are ignored); otherwise the file must have exactly
-    178 numeric columns.
+    Two layouts are accepted:
+
+    * **Segments:** one row per segment, in columns ``X1``..``X178`` (other
+      columns such as ``Unnamed`` or ``y`` are ignored) or in exactly 178
+      unnamed columns. Must already be at 178 Hz.
+    * **Continuous signal:** a single column of samples, any length, with or
+      without a header. It is resampled from ``sampling_rate`` to 178 Hz and
+      cut into one-second segments; a trailing partial second is dropped.
     """
     data = pd.read_csv(path)
+    if data.shape[1] == 1:
+        signal = _single_column(path, data)
+        return segment_signal(signal, sampling_rate)
+
     if data.empty:
         raise ValueError(f"{path} has no rows")
+    if sampling_rate != SAMPLING_RATE:
+        raise ValueError("Segment files must already be at 178 Hz; resampling only "
+                         "applies to single-column signals")
     if all(c in data.columns for c in FEATURE_COLUMNS):
         data = data[FEATURE_COLUMNS]
     elif data.shape[1] == N_FEATURES:
         data.columns = FEATURE_COLUMNS
     else:
         raise ValueError(
-            f"{path} has {data.shape[1]} columns; expected {N_FEATURES} EEG samples (X1..X{N_FEATURES})"
+            f"{path} has {data.shape[1]} columns; expected {N_FEATURES} EEG samples "
+            f"(X1..X{N_FEATURES}) or a single column holding a continuous signal"
         )
+    return _validated(data, path)
+
+
+def _single_column(path, data):
+    """Values of a one-column CSV, whether or not its first line is a header."""
+    column = data.columns[0]
     try:
-        return data.astype(float)
+        first = [float(column)]  # no header: pandas used the first sample as a name
+    except ValueError:
+        first = []
+    values = pd.to_numeric(data.iloc[:, 0], errors="coerce")
+    if values.isna().any():
+        bad = int(values.isna().idxmax()) + 2
+        raise ValueError(f"{path} has a missing or non-numeric value on line {bad}")
+    return np.concatenate([first, values.to_numpy(dtype=float)])
+
+
+def segment_signal(signal, sampling_rate=SAMPLING_RATE):
+    """Resample a 1-D signal to 178 Hz and cut it into one-second segments."""
+    signal = np.asarray(signal, dtype=float)
+    if sampling_rate <= 0:
+        raise ValueError("sampling_rate must be positive")
+    if sampling_rate != SAMPLING_RATE:
+        rate = int(round(sampling_rate))
+        if not math.isclose(rate, sampling_rate):
+            raise ValueError("sampling_rate must be a whole number of Hz")
+        g = math.gcd(SAMPLING_RATE, rate)
+        signal = resample_poly(signal, SAMPLING_RATE // g, rate // g)
+    n_segments = len(signal) // N_FEATURES
+    if n_segments == 0:
+        raise ValueError(f"The signal is shorter than one second ({len(signal)} samples at 178 Hz)")
+    leftover = len(signal) - n_segments * N_FEATURES
+    if leftover:
+        warnings.warn(f"Dropped the last {leftover} samples (an incomplete second)", stacklevel=2)
+    segments = signal[: n_segments * N_FEATURES].reshape(n_segments, N_FEATURES)
+    return _validated(pd.DataFrame(segments, columns=FEATURE_COLUMNS), "signal")
+
+
+def _validated(data, source):
+    try:
+        data = data.astype(float)
     except ValueError as exc:
-        raise ValueError(f"{path} contains non-numeric values") from exc
+        raise ValueError(f"{source} contains non-numeric values") from exc
+    bad = ~np.isfinite(data.to_numpy())
+    if bad.any():
+        row, col = np.argwhere(bad)[0]
+        raise ValueError(
+            f"{source} has a missing or infinite value in segment {row + 1}, column {data.columns[col]}"
+        )
+    return data
 
 
 def predict(model, segments):
     """Return one 0/1 prediction per segment (1 = seizure activity)."""
     return [int(p) for p in model.predict(segments)]
+
+
+def seizure_scores(model, segments):
+    """Return a 0-1 seizure score per segment.
+
+    The model's probability where it has one; for majority-vote models, the
+    share of member models voting "seizure".
+    """
+    if hasattr(model, "predict_proba"):
+        return model.predict_proba(segments)[:, 1].tolist()
+    if hasattr(model, "vote_share"):
+        return model.vote_share(segments).tolist()
+    # A hard VotingClassifier, possibly at the end of a Pipeline: transform()
+    # returns each member's predicted class.
+    steps = [step for _, step in model.steps] if hasattr(model, "steps") else [model]
+    features = segments
+    for step in steps[:-1]:
+        features = step.transform(features)
+    return steps[-1].transform(features).astype(float).mean(axis=1).tolist()
+
+
+def seizure_intervals(results):
+    """Merge consecutive seizure segments into ``(start_s, end_s)`` intervals.
+
+    Segments are one second long, so segment ``i`` (0-based) spans seconds
+    ``i`` to ``i + 1``.
+    """
+    intervals = []
+    for i, r in enumerate(results):
+        if not r:
+            continue
+        if intervals and intervals[-1][1] == i:
+            intervals[-1] = (intervals[-1][0], i + 1)
+        else:
+            intervals.append((i, i + 1))
+    return intervals
+
+
+def format_clock(seconds):
+    """Seconds as m:ss."""
+    minutes, seconds = divmod(int(seconds), 60)
+    return f"{minutes}:{seconds:02d}"
+

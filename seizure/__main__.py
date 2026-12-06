@@ -10,10 +10,15 @@ import sys
 
 from .data import DEFAULT_DATASET
 from .models import MODELS
-from .predict import load_patient_csv, predict
+from .predict import (
+    DISCLAIMER,
+    format_clock,
+    load_patient_csv,
+    predict,
+    seizure_intervals,
+    seizure_scores,
+)
 from .training import cross_validate, load_model, model_path, train
-
-DISCLAIMER = "Research prototype: not a medical device. Do not use for diagnosis."
 
 
 def main(argv=None):
@@ -29,9 +34,14 @@ def main(argv=None):
     p_eval.add_argument("--folds", type=int, default=5)
     p_eval.add_argument("--dataset", default=DEFAULT_DATASET, help="training CSV")
 
-    p_pred = sub.add_parser("predict", help="classify each segment in a patient CSV")
-    p_pred.add_argument("csv")
+    p_pred = sub.add_parser("predict", help="classify each second of a patient CSV")
+    p_pred.add_argument("csv", help="178-column segments, or a single-column continuous signal")
     p_pred.add_argument("--model", default="rf", help="model id or path to a .joblib file")
+    p_pred.add_argument("--sampling-rate", type=float, default=178,
+                        help="Hz, for single-column signals (default 178)")
+    p_pred.add_argument("--all", action="store_true",
+                        help="list every segment, not only seizure intervals")
+    p_pred.add_argument("--plot", metavar="PNG", help="save a chart of the recording")
 
     args = parser.parse_args(argv)
 
@@ -49,9 +59,27 @@ def main(argv=None):
         print(f"No trained model at {path}. Train it first: python -m seizure train {args.model}",
               file=sys.stderr)
         return 1
-    results = predict(model, load_patient_csv(args.csv))
-    for i, r in enumerate(results, 1):
-        print(f"segment {i}: {'seizure activity' if r else 'no seizure activity'}")
+    try:
+        segments = load_patient_csv(args.csv, args.sampling_rate)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot read {args.csv}: {exc}", file=sys.stderr)
+        return 1
+    results = predict(model, segments)
+    scores = seizure_scores(model, segments)
+
+    if args.all or len(results) <= 10:
+        for i, (r, score) in enumerate(zip(results, scores), 1):
+            label = "seizure activity" if r else "no seizure activity"
+            print(f"segment {i}: {label} (seizure score {score:.2f})")
+    intervals = seizure_intervals(results)
+    print(f"{sum(results)} of {len(results)} one-second segments show seizure activity.")
+    for start, end in intervals:
+        peak = max(scores[start:end])
+        print(f"  seizure activity {format_clock(start)}-{format_clock(end)} (peak score {peak:.2f})")
+    if args.plot:
+        from .plotting import plot_recording
+        plot_recording(segments, results, scores).savefig(args.plot, dpi=150)
+        print(f"Chart saved to {args.plot}")
     print(DISCLAIMER)
     return 0
 

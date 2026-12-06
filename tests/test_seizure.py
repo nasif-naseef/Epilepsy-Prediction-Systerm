@@ -3,7 +3,17 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from seizure import load_dataset, load_patient_csv, predict, train, train_test_split_by_recording
+from seizure import (
+    load_dataset,
+    load_patient_csv,
+    plot_recording,
+    predict,
+    seizure_intervals,
+    seizure_scores,
+    segment_signal,
+    train,
+    train_test_split_by_recording,
+)
 from seizure.__main__ import main as cli
 from seizure.data import FEATURE_COLUMNS
 from seizure.features import EEGFeatures
@@ -134,3 +144,70 @@ def test_load_model_warns_on_version_mismatch(tmp_path):
 def test_cli_evaluate(small_dataset, capsys):
     assert cli(["evaluate", "ada", "--folds", "3", "--dataset", str(small_dataset)]) == 0
     assert "fold 3/3" in capsys.readouterr().out
+
+
+# Continuous recordings, validation and scores ------------------------------
+
+@pytest.mark.parametrize("header", [True, False])
+def test_single_column_signal_is_segmented(tmp_path, header):
+    path = tmp_path / "signal.csv"
+    pd.DataFrame({"eeg": np.arange(178 * 3 + 10)}).to_csv(path, index=False, header=header)
+    with pytest.warns(UserWarning, match="Dropped the last 10"):
+        segments = load_patient_csv(path)
+    assert segments.shape == (3, 178)
+    assert segments.iloc[1, 0] == 178  # no sample lost or duplicated at the header
+
+
+def test_segment_signal_resamples():
+    t = np.arange(256 * 4) / 256
+    segments = segment_signal(np.sin(2 * np.pi * 5 * t), sampling_rate=256)
+    assert segments.shape == (4, 178)
+
+
+def test_segment_signal_rejects_too_short():
+    with pytest.raises(ValueError, match="shorter than one second"):
+        segment_signal(np.zeros(100))
+
+
+@pytest.mark.parametrize("bad", ["", "inf"])
+def test_missing_or_infinite_values_are_rejected(tmp_path, bad):
+    row = [str(v) for v in range(178)]
+    row[5] = bad
+    path = tmp_path / "bad.csv"
+    path.write_text(",".join(FEATURE_COLUMNS) + "\n" + ",".join(row) + "\n")
+    with pytest.raises(ValueError, match="segment 1, column X6"):
+        load_patient_csv(path)
+
+
+def test_seizure_intervals():
+    assert seizure_intervals([0, 1, 1, 0, 1, 0, 0, 1]) == [(1, 3), (4, 5), (7, 8)]
+    assert seizure_intervals([0, 0]) == []
+
+
+@pytest.mark.parametrize("model_id", ["rf", "mv", "ensemble"])
+def test_seizure_scores_agree_with_predictions(small_dataset, tmp_path, model_id):
+    model, _, _ = train(model_id, small_dataset, tmp_path, log=lambda _: None)
+    X, _, _ = load_dataset(small_dataset)
+    scores = seizure_scores(model, X)
+    assert all(0 <= s <= 1 for s in scores)
+    assert [int(s > 0.5) for s in scores] == predict(model, X)
+
+
+def test_plot_recording():
+    segments = segment_signal(np.zeros(178 * 4))
+    fig = plot_recording(segments, [0, 1, 1, 0], [0.1, 0.9, 0.8, 0.2])
+    assert len(fig.axes) == 2
+
+
+def test_cli_predict_continuous(small_dataset, tmp_path, capsys):
+    train("rf", small_dataset, tmp_path, log=lambda _: None)
+    png = tmp_path / "chart.png"
+    code = cli(["predict", "Input/Continuous_example.csv", "--model",
+                str(model_path("rf", tmp_path)), "--plot", str(png)])
+    out = capsys.readouterr().out
+    assert code == 0 and "of 69 one-second segments" in out and png.exists()
+
+
+def test_cli_predict_unreadable_file(capsys):
+    assert cli(["predict", "README.md", "--model", "Classifier/rf.joblib"]) == 1
+    assert "Cannot read" in capsys.readouterr().err

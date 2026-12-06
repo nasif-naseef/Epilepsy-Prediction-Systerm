@@ -13,10 +13,18 @@ import warnings
 from tkinter import filedialog, messagebox
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from matplotlib.figure import Figure
 
-from seizure import MODELS, load_patient_csv, predict, train
-from seizure.__main__ import DISCLAIMER
+from seizure import (
+    DISCLAIMER,
+    MODELS,
+    load_patient_csv,
+    format_clock,
+    plot_recording,
+    predict,
+    seizure_intervals,
+    seizure_scores,
+    train,
+)
 from seizure.data import PROJECT_ROOT
 from seizure.training import MODEL_DIR, format_metrics, load_model_info
 
@@ -71,6 +79,13 @@ class App:
         self.predict_button = tk.Button(root, text="Select Patient Record",
                                         command=self.predict_file, state="disabled", **BUTTON)
         self.predict_button.pack(pady=3)
+
+        rate_row = tk.Frame(root, bg=BG)
+        rate_row.pack(pady=(6, 0))
+        tk.Label(rate_row, text="Sampling rate of single-column recordings (Hz):",
+                 bg=BG, font=("Helvetica", 9)).pack(side="left")
+        self.sampling_rate = tk.StringVar(value="178")
+        tk.Entry(rate_row, textvariable=self.sampling_rate, width=6).pack(side="left", padx=4)
 
         tk.Label(root, text=DISCLAIMER, bg=BG, fg="#444", font=("Helvetica", 8),
                  wraplength=380).pack(pady=(12, 0))
@@ -166,39 +181,38 @@ class App:
         if not path:
             return
         try:
-            segments = load_patient_csv(path)
+            rate = float(self.sampling_rate.get())
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                segments = load_patient_csv(path, rate)
             results = predict(self.model, segments)
+            scores = seizure_scores(self.model, segments)
         except Exception as exc:
             messagebox.showerror("Could not classify record", str(exc))
             return
         self.leds.show(any(results))
-        self.show_results(path, segments, results)
+        self.show_results(segments, results, scores)
 
-    def show_results(self, path, segments, results):
+    def show_results(self, segments, results, scores):
         n_seizure = sum(results)
         win = tk.Toplevel(self.root, bg=BG, padx=10, pady=10)
         win.title("Result")
 
         if n_seizure:
-            summary = (f"Seizure-like activity detected in {n_seizure} of {len(results)} "
-                       "segment(s). Please consult a clinician.")
+            intervals = seizure_intervals(results)
+            spans = ", ".join(f"{format_clock(a)}-{format_clock(b)}" for a, b in intervals[:5])
+            more = " ..." if len(intervals) > 5 else ""
+            summary = (f"Seizure-like activity in {n_seizure} of {len(results)} second(s): "
+                       f"{spans}{more}. Please consult a clinician.")
             colour = "#a00000"
         else:
-            summary = f"No seizure-like activity detected in {len(results)} segment(s)."
+            summary = f"No seizure-like activity detected in {len(results)} second(s)."
             colour = "#006000"
         tk.Label(win, text=summary, bg=BG, fg=colour, font=("Helvetica", 11, "bold"),
-                 wraplength=600).pack()
+                 wraplength=650).pack()
         tk.Label(win, text=f"Model: {self.model_label}", bg=BG).pack()
 
-        fig = Figure(figsize=(7, 3), dpi=100)
-        ax = fig.add_subplot()
-        for i, (row, result) in enumerate(zip(segments.values, results), 1):
-            ax.plot(row, label=f"Segment {i}: {'seizure' if result else 'normal'}",
-                    color="tab:red" if result else None)
-        ax.set_xlabel("Sample (178 per second)")
-        ax.set_ylabel("EEG amplitude")
-        ax.legend(fontsize=8)
-        fig.tight_layout()
+        fig = plot_recording(segments, results, scores)
         FigureCanvasTkAgg(fig, master=win).get_tk_widget().pack()
         tk.Label(win, text=DISCLAIMER, bg=BG, font=("Helvetica", 8)).pack()
 

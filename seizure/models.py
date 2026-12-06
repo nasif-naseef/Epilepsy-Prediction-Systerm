@@ -82,10 +82,13 @@ class PrefitMajorityVote(ClassifierMixin, BaseEstimator):
         self.classes_ = np.unique(y)
         return self
 
+    def vote_share(self, X):
+        """Share of members predicting seizure, per segment."""
+        return np.array([est.predict(X) for _, est in self.estimators]).astype(int).mean(axis=0)
+
     def predict(self, X):
-        votes = np.array([est.predict(X) for _, est in self.estimators]).astype(int)
         # Binary labels: seizure wins when more than half the members say so.
-        return (votes.mean(axis=0) > 0.5).astype(int)
+        return (self.vote_share(X) > 0.5).astype(int)
 
 
 @dataclass(frozen=True)

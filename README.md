@@ -12,7 +12,7 @@ optional status LEDs on a Raspberry Pi.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -e ".[test]"        # or: pip install -r requirements.txt
 # The GUI also needs Tk: e.g. `sudo apt install python3-tk` on Debian/Raspberry Pi OS
 ```
 
@@ -20,8 +20,10 @@ pip install -r requirements.txt
 
 **GUI:** `python main.py`
 
-1. **Train Model** (pick a method) or **Choose Trained Model** (load a `.joblib` file from `Classifier/`).
-2. **Select Patient Record**: pick a CSV from `Input/`. Every segment in the file is classified and plotted.
+1. **Train Model** (pick a method) or **Choose Trained Model** (load a `.joblib` file from `Classifier/`; its saved scores are shown).
+2. For a single-column recording, set its sampling rate.
+3. **Select Patient Record**: pick a CSV from `Input/`. Every second is classified, and a chart shows
+   the EEG with seizure seconds shaded and the model's seizure score per second.
 
 **Command line:**
 
@@ -29,7 +31,14 @@ pip install -r requirements.txt
 python -m seizure train rf                                 # rf, gb, mv, bag, ada, ensemble
 python -m seizure evaluate rf                              # 5-fold cross-validation, saves nothing
 python -m seizure predict Input/Patient1.csv --model ensemble
+python -m seizure predict Input/Continuous_example.csv --model gb --plot chart.png
+python -m seizure predict my_recording.csv --sampling-rate 256    # resampled to 178 Hz
 ```
+
+After `pip install -e .`, `seizure` works in place of `python -m seizure`.
+Predictions report seizure intervals as m:ss–m:ss with a 0–1 score: the
+model's probability, or the share of member models voting "seizure" for the
+majority-vote models. `--all` lists every second.
 
 **Tests:** `python -m pytest`
 
@@ -71,9 +80,24 @@ showed 100%, which said nothing about performance on new patients.
 
 ## Input format
 
-CSV with one row per one-second segment and 178 EEG samples per row, either
-in columns `X1`…`X178` (extra columns are ignored) or as exactly 178 unnamed
-columns. See `Input/` for examples.
+Two CSV layouts are accepted:
+
+- **Segments:** one row per one-second segment of 178 samples (178 Hz),
+  either in columns `X1`…`X178` (extra columns are ignored) or as exactly 178
+  unnamed columns. Examples: `Input/Patient1.csv` to `Patient4.csv`.
+- **Continuous signal:** a single column of samples of any length, with or
+  without a header. It is resampled from the given sampling rate to 178 Hz
+  and cut into one-second segments; a trailing partial second is dropped.
+  `Input/Continuous_example.csv` is 69 seconds: two non-seizure recordings
+  with a seizure recording between them (0:23–0:46), all from the quarter of
+  recordings the saved models were not trained on.
+
+Files with missing, non-numeric or infinite values are rejected with the
+position of the first bad value.
+
+The models were trained on this one dataset, recorded with one setup. On
+EEG from other equipment, montages or amplitude scales they may be
+unreliable, and a wrong sampling rate shifts every timestamp.
 
 ## Dataset
 
@@ -86,7 +110,7 @@ are merged into one class here.
 
 ```
 main.py            Tkinter GUI
-seizure/           data loading, features, models, training, prediction, CLI
+seizure/           data loading, features, models, training, prediction, charts, CLI
 tests/             pytest suite (also run by GitHub Actions)
 Classifier/        trained models (.joblib)
 Input/             example patient records
