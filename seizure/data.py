@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import StratifiedGroupKFold
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATASET = PROJECT_ROOT / "Dataset" / "Epileptic Seizure Recognition.csv"
@@ -45,8 +45,18 @@ def load_dataset(path=DEFAULT_DATASET):
     return X, y, groups
 
 
-def train_test_split_by_recording(X, y, groups, test_size=0.3, random_state=42):
-    """Split so that no recording has segments in both train and test."""
-    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_state)
-    train_idx, test_idx = next(splitter.split(X, y, groups))
+def recording_folds(X, y, groups, n_splits=5, random_state=42):
+    """Yield ``(train_idx, test_idx)`` folds that keep each recording whole.
+
+    Folds are also stratified: every fold gets about the same share of
+    seizure recordings. Without that, seizure recordings bunch up in one fold
+    and the scores swing wildly between folds.
+    """
+    folds = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    return folds.split(X, y, groups)
+
+
+def train_test_split_by_recording(X, y, groups, n_splits=4, random_state=42):
+    """Hold out one of ``n_splits`` stratified recording folds (25% by default)."""
+    train_idx, test_idx = next(recording_folds(X, y, groups, n_splits, random_state))
     return X.iloc[train_idx], X.iloc[test_idx], y.iloc[train_idx], y.iloc[test_idx]

@@ -26,7 +26,8 @@ pip install -r requirements.txt
 **Command line:**
 
 ```bash
-python -m seizure train rf                                 # rf, mv, bag, ada, ensemble
+python -m seizure train rf                                 # rf, gb, mv, bag, ada, ensemble
+python -m seizure evaluate rf                              # 5-fold cross-validation, saves nothing
 python -m seizure predict Input/Patient1.csv --model ensemble
 ```
 
@@ -34,28 +35,39 @@ python -m seizure predict Input/Patient1.csv --model ensemble
 
 ## Models
 
-Scores on recordings held out from training (30% of recordings), from
-`python -m seizure train <id>`:
+Every model works on 20 signal features per segment (amplitude statistics,
+line length, Hjorth mobility, zero crossings, and absolute and relative power
+in the delta to gamma bands; see `seizure/features.py`), not on the raw
+samples. Scores come from 5-fold cross-validation by recording
+(`python -m seizure evaluate <id>`), shown as mean ± standard deviation across folds:
 
 | id | Model | Accuracy | Sensitivity | Specificity | F1 |
 |----|-------|---------:|------------:|------------:|---:|
-| `bag` | Bagging of PCA + RBF-SVM | 98.6% | 95.4% | 99.5% | 96.6% |
-| `rf` | Random Forest (300 trees) | 98.5% | 93.6% | 99.7% | 96.1% |
-| `ensemble` | Majority vote of `ada`, `bag`, `rf` | 98.2% | 92.5% | 99.7% | 95.4% |
-| `mv` | Majority vote of SVM, logistic regression, decision tree | 95.5% | 82.3% | 98.8% | 88.1% |
-| `ada` | AdaBoost on decision stumps | 93.5% | 70.0% | 99.4% | 81.2% |
+| `rf` | Random Forest (300 trees) | 98.3% ± 0.6 | 95.8% ± 3.8 | 99.0% ± 0.2 | 95.8% ± 1.6 |
+| `gb` | Gradient Boosting | 98.3% ± 0.4 | 96.0% ± 3.5 | 98.8% ± 0.4 | 95.6% ± 1.2 |
+| `mv` | Majority vote of SVM, logistic regression, decision tree | 98.1% ± 0.4 | 96.0% ± 2.6 | 98.7% ± 0.5 | 95.4% ± 1.1 |
+| `ensemble` | Majority vote of `ada`, `bag`, `rf` | 97.9% ± 0.4 | 96.8% ± 3.5 | 98.1% ± 0.5 | 94.8% ± 1.1 |
+| `bag` | Bagging of RBF-SVMs | 97.8% ± 0.4 | 96.7% ± 3.2 | 98.1% ± 0.5 | 94.7% ± 1.2 |
+| `ada` | AdaBoost on decision stumps | 96.0% ± 0.5 | 97.5% ± 2.9 | 95.6% ± 1.2 | 90.7% ± 1.0 |
 
 Sensitivity is the share of seizure segments detected, and specificity is the
-share of non-seizure segments correctly cleared.
+share of non-seizure segments correctly cleared. Under the same test, the
+earlier raw-sample models scored F1 81.0% (AdaBoost), 92.7% (Random Forest)
+and 85.5% (Majority Voting); AdaBoost missed 28% of seizures.
+
+`python -m seizure train <id>` trains on three quarters of the recordings and
+saves the model together with its scores on the remaining quarter. The GUI
+shows those scores when you load a saved model.
 
 ### How models are evaluated
 
 The dataset holds 500 recordings, each cut into 23 segments. Segments from one
 recording look alike, so the data is split **by recording**: no recording
-appears in both training and test data. The minority (seizure) class is
-oversampled in the **training set only**. Earlier versions oversampled before
-splitting and reported accuracy on the training data. That showed 100%, which
-said nothing about performance on new patients.
+appears in both training and test data. Folds are also **stratified**, so
+each fold has the same share of seizure recordings. The minority (seizure)
+class is oversampled in the **training data only**. Earlier versions
+oversampled before splitting and reported accuracy on the training data. That
+showed 100%, which said nothing about performance on new patients.
 
 ## Input format
 
@@ -74,8 +86,8 @@ are merged into one class here.
 
 ```
 main.py            Tkinter GUI
-seizure/           data loading, models, training and prediction (also a CLI)
-tests/             pytest suite
+seizure/           data loading, features, models, training, prediction, CLI
+tests/             pytest suite (also run by GitHub Actions)
 Classifier/        trained models (.joblib)
 Input/             example patient records
 ```

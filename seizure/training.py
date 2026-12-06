@@ -1,12 +1,22 @@
 """Training, evaluating and saving models."""
 
+import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
+import numpy as np
+import sklearn
 from imblearn.over_sampling import RandomOverSampler
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
-from .data import DEFAULT_DATASET, PROJECT_ROOT, load_dataset, train_test_split_by_recording
+from .data import (
+    DEFAULT_DATASET,
+    PROJECT_ROOT,
+    load_dataset,
+    recording_folds,
+    train_test_split_by_recording,
+)
 from .models import MODELS, RANDOM_STATE, PrefitMajorityVote
 
 MODEL_DIR = PROJECT_ROOT / "Classifier"
@@ -16,21 +26,40 @@ def model_path(model_id, model_dir=MODEL_DIR):
     return Path(model_dir) / f"{model_id}.joblib"
 
 
-def save_model(model, model_id, model_dir=MODEL_DIR):
+def save_model(model, model_id, metrics=None, model_dir=MODEL_DIR):
     path = model_path(model_id, model_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"model_id": model_id, "model": model}, path, compress=3)
+    joblib.dump({
+        "model_id": model_id,
+        "model": model,
+        "metrics": metrics or {},
+        "sklearn_version": sklearn.__version__,
+        "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }, path, compress=3)
     return path
 
 
-def load_model(path):
-    """Load a model saved by :func:`save_model`; returns ``(model_id, model)``.
+def load_model_info(path):
+    """Load a file saved by :func:`save_model` and return its contents as a dict.
 
     Only load files you trust: loading runs code stored in the file.
     """
     saved = joblib.load(path)
     if not isinstance(saved, dict) or "model" not in saved:
         raise ValueError(f"{path} was not saved by this app")
+    trained_with = saved.get("sklearn_version")
+    if trained_with and trained_with.split(".")[:2] != sklearn.__version__.split(".")[:2]:
+        warnings.warn(
+            f"{Path(path).name} was trained with scikit-learn {trained_with} but "
+            f"{sklearn.__version__} is installed; retrain it if predictions look wrong.",
+            stacklevel=2,
+        )
+    return saved
+
+
+def load_model(path):
+    """Return ``(model_id, model)`` from a file saved by :func:`save_model`."""
+    saved = load_model_info(path)
     return saved["model_id"], saved["model"]
 
 
@@ -46,8 +75,31 @@ def evaluate(model, X, y):
     }
 
 
+def fit_balanced(model, X, y):
+    """Fit on a class-balanced copy of the training data.
+
+    Oversampling is applied to training data only, so evaluation data keeps
+    the real class mix and never contains copies of training rows.
+    """
+    X_bal, y_bal = RandomOverSampler(random_state=RANDOM_STATE).fit_resample(X, y)
+    return model.fit(X_bal, y_bal)
+
+
+def _fit_spec(model_id, X, y):
+    """Fit a fresh ``model_id`` (and, for ensembles, fresh members)."""
+    spec = MODELS[model_id]
+    if spec.members:
+        members = [(m, _fit_spec(m, X, y)) for m in spec.members]
+        return PrefitMajorityVote(members).fit(X, y)
+    return fit_balanced(spec.build(), X, y)
+
+
 def train(model_id, dataset=DEFAULT_DATASET, model_dir=MODEL_DIR, log=print):
-    """Train ``model_id``, save it and return ``(model, test_metrics, path)``."""
+    """Train ``model_id``, save it and return ``(model, test_metrics, path)``.
+
+    One stratified quarter of the recordings is held out to score the model.
+    An ensemble reuses its members' saved models, training missing ones first.
+    """
     spec = MODELS[model_id]
     X, y, groups = load_dataset(dataset)
     X_train, X_test, y_train, y_test = train_test_split_by_recording(X, y, groups)
@@ -62,18 +114,34 @@ def train(model_id, dataset=DEFAULT_DATASET, model_dir=MODEL_DIR, log=print):
             members.append((member_id, load_model(path)[1]))
         model = PrefitMajorityVote(members).fit(X_train, y_train)
     else:
-        # Balance classes on the training set only, so the test set keeps
-        # the real class mix and contains no copies of training rows.
-        sampler = RandomOverSampler(random_state=RANDOM_STATE)
-        X_bal, y_bal = sampler.fit_resample(X_train, y_train)
-        log(f"Training {spec.label} on {len(X_bal)} segments...")
-        model = spec.build().fit(X_bal, y_bal)
+        log(f"Training {spec.label} on {len(X_train)} segments...")
+        model = fit_balanced(spec.build(), X_train, y_train)
 
     metrics = evaluate(model, X_test, y_test)
-    path = save_model(model, model_id, model_dir)
+    path = save_model(model, model_id, metrics, model_dir)
     log(f"{spec.label}: " + format_metrics(metrics))
     return model, metrics, path
 
 
+def cross_validate(model_id, dataset=DEFAULT_DATASET, n_splits=5, log=print):
+    """Score ``model_id`` over ``n_splits`` recording folds; nothing is saved.
+
+    Returns ``{metric: (mean, std)}``. More reliable than the single hold-out
+    score from :func:`train`, at ``n_splits`` times the cost.
+    """
+    X, y, groups = load_dataset(dataset)
+    scores = []
+    for i, (tr, te) in enumerate(recording_folds(X, y, groups, n_splits), 1):
+        model = _fit_spec(model_id, X.iloc[tr], y.iloc[tr])
+        scores.append(evaluate(model, X.iloc[te], y.iloc[te]))
+        log(f"fold {i}/{n_splits}: " + format_metrics(scores[-1]))
+    summary = {k: (float(np.mean([s[k] for s in scores])), float(np.std([s[k] for s in scores])))
+               for k in scores[0]}
+    log(f"{MODELS[model_id].label}: " + ", ".join(
+        f"{k} {m:.1%} ± {s:.1%}" for k, (m, s) in summary.items()))
+    return summary
+
+
 def format_metrics(metrics):
     return ", ".join(f"{name} {value:.1%}" for name, value in metrics.items())
+

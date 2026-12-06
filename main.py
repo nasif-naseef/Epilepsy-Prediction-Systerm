@@ -9,15 +9,16 @@ lights for seizure activity and a green LED (GPIO 23) otherwise.
 import queue
 import threading
 import tkinter as tk
+import warnings
 from tkinter import filedialog, messagebox
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-from seizure import MODELS, load_model, load_patient_csv, predict, train
+from seizure import MODELS, load_patient_csv, predict, train
 from seizure.__main__ import DISCLAIMER
 from seizure.data import PROJECT_ROOT
-from seizure.training import MODEL_DIR, format_metrics
+from seizure.training import MODEL_DIR, format_metrics, load_model_info
 
 BG = "lightgrey"
 BUTTON = {"bg": "brown", "fg": "white", "font": ("Helvetica", 10, "bold"), "width": 30}
@@ -141,11 +142,20 @@ class App:
         if not path:
             return
         try:
-            model_id, model = load_model(path)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                info = load_model_info(path)
         except Exception as exc:
             messagebox.showerror("Could not load model", str(exc))
             return
-        self.set_model(model_id, model)
+        self.set_model(info["model_id"], info["model"])
+        details = [f"Model: {self.model_label}"]
+        if info.get("trained_at"):
+            details.append(f"Trained: {info['trained_at'][:10]}")
+        if info.get("metrics"):
+            details.append("Held-out scores:\n" + format_metrics(info["metrics"]).replace(", ", "\n"))
+        details += [f"Warning: {w.message}" for w in caught]
+        messagebox.showinfo("Model loaded", "\n\n".join(details))
 
     # Prediction ---------------------------------------------------------
 

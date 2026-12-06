@@ -5,36 +5,38 @@ from typing import Callable
 
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin
-from sklearn.decomposition import PCA
 from sklearn.ensemble import (
     AdaBoostClassifier,
     BaggingClassifier,
+    HistGradientBoostingClassifier,
     RandomForestClassifier,
     VotingClassifier,
 )
 from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 
+from .features import EEGFeatures
+
 RANDOM_STATE = 0
+
+
+def with_features(classifier):
+    """Every model sees EEG features (see features.py), not raw samples."""
+    return make_pipeline(EEGFeatures(), classifier)
 
 
 def make_adaboost():
     stump = DecisionTreeClassifier(max_depth=1, random_state=RANDOM_STATE)
-    return AdaBoostClassifier(
-        estimator=stump, n_estimators=100, learning_rate=0.1, random_state=RANDOM_STATE
-    )
+    return with_features(AdaBoostClassifier(
+        estimator=stump, n_estimators=100, learning_rate=0.1, random_state=RANDOM_STATE))
 
 
 def make_bagging():
-    svc = Pipeline([
-        ("scale", StandardScaler()),
-        ("pca", PCA(n_components=0.8, random_state=RANDOM_STATE)),
-        ("svc", SVC(kernel="rbf", random_state=RANDOM_STATE)),
-    ])
-    return BaggingClassifier(
+    svc = Pipeline([("scale", StandardScaler()), ("svc", SVC(kernel="rbf", random_state=RANDOM_STATE))])
+    return with_features(BaggingClassifier(
         estimator=svc,
         n_estimators=10,
         max_samples=0.5,
@@ -43,16 +45,16 @@ def make_bagging():
         bootstrap_features=True,
         n_jobs=-1,
         random_state=RANDOM_STATE,
-    )
+    ))
 
 
 def make_random_forest():
-    return RandomForestClassifier(
-        n_estimators=300,
-        max_features="sqrt",
-        n_jobs=-1,
-        random_state=RANDOM_STATE,
-    )
+    return with_features(RandomForestClassifier(
+        n_estimators=300, max_features="sqrt", n_jobs=-1, random_state=RANDOM_STATE))
+
+
+def make_gradient_boosting():
+    return with_features(HistGradientBoostingClassifier(random_state=RANDOM_STATE))
 
 
 def make_majority_voting():
@@ -63,7 +65,7 @@ def make_majority_voting():
         ("lr", LogisticRegression(solver="liblinear", random_state=RANDOM_STATE)),
     ])
     dt = DecisionTreeClassifier(random_state=RANDOM_STATE)
-    return VotingClassifier([("svm", svm), ("lr", lr), ("dt", dt)], voting="hard")
+    return with_features(VotingClassifier([("svm", svm), ("lr", lr), ("dt", dt)], voting="hard"))
 
 
 class PrefitMajorityVote(ClassifierMixin, BaseEstimator):
@@ -99,5 +101,6 @@ MODELS = {
     "mv": ModelSpec("Majority Voting [SVM, LR, DT]", make_majority_voting),
     "bag": ModelSpec("Bagging (SVM)", make_bagging),
     "ada": ModelSpec("AdaBoost", make_adaboost),
+    "gb": ModelSpec("Gradient Boosting", make_gradient_boosting),
     "ensemble": ModelSpec("Majority Voting [AdaBoost, Bagging, RF]", None, ("ada", "bag", "rf")),
 }
