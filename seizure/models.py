@@ -1,0 +1,103 @@
+"""The classifiers the app can train, keyed by a short id."""
+
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.decomposition import PCA
+from sklearn.ensemble import (
+    AdaBoostClassifier,
+    BaggingClassifier,
+    RandomForestClassifier,
+    VotingClassifier,
+)
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
+
+RANDOM_STATE = 0
+
+
+def make_adaboost():
+    stump = DecisionTreeClassifier(max_depth=1, random_state=RANDOM_STATE)
+    return AdaBoostClassifier(
+        estimator=stump, n_estimators=100, learning_rate=0.1, random_state=RANDOM_STATE
+    )
+
+
+def make_bagging():
+    svc = Pipeline([
+        ("scale", StandardScaler()),
+        ("pca", PCA(n_components=0.8, random_state=RANDOM_STATE)),
+        ("svc", SVC(kernel="rbf", random_state=RANDOM_STATE)),
+    ])
+    return BaggingClassifier(
+        estimator=svc,
+        n_estimators=10,
+        max_samples=0.5,
+        max_features=0.5,
+        bootstrap=True,
+        bootstrap_features=True,
+        n_jobs=-1,
+        random_state=RANDOM_STATE,
+    )
+
+
+def make_random_forest():
+    return RandomForestClassifier(
+        n_estimators=300,
+        max_features="sqrt",
+        n_jobs=-1,
+        random_state=RANDOM_STATE,
+    )
+
+
+def make_majority_voting():
+    """Hard (majority) vote of an SVM, logistic regression and a decision tree."""
+    svm = Pipeline([("scale", StandardScaler()), ("svc", SVC(kernel="rbf", gamma="auto"))])
+    lr = Pipeline([
+        ("scale", StandardScaler()),
+        ("lr", LogisticRegression(solver="liblinear", random_state=RANDOM_STATE)),
+    ])
+    dt = DecisionTreeClassifier(random_state=RANDOM_STATE)
+    return VotingClassifier([("svm", svm), ("lr", lr), ("dt", dt)], voting="hard")
+
+
+class PrefitMajorityVote(ClassifierMixin, BaseEstimator):
+    """Majority vote over classifiers that are already trained.
+
+    scikit-learn's ``VotingClassifier`` always refits its members, so it
+    cannot combine saved models as they are.
+    """
+
+    def __init__(self, estimators):
+        self.estimators = estimators
+
+    def fit(self, X, y):
+        self.classes_ = np.unique(y)
+        return self
+
+    def predict(self, X):
+        votes = np.array([est.predict(X) for _, est in self.estimators]).astype(int)
+        # Binary labels: seizure wins when more than half the members say so.
+        return (votes.mean(axis=0) > 0.5).astype(int)
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    label: str
+    build: Callable[[], BaseEstimator]
+    # Ids of saved models this one is built from, instead of training.
+    members: tuple = ()
+
+
+MODELS = {
+    "rf": ModelSpec("Random Forest", make_random_forest),
+    "mv": ModelSpec("Majority Voting [SVM, LR, DT]", make_majority_voting),
+    "bag": ModelSpec("Bagging (SVM)", make_bagging),
+    "ada": ModelSpec("AdaBoost", make_adaboost),
+    "ensemble": ModelSpec("Majority Voting [AdaBoost, Bagging, RF]", None, ("ada", "bag", "rf")),
+}

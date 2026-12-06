@@ -1,0 +1,23 @@
+"""Seizure detection from single-channel EEG segments.
+
+The GUI (``main.py``) and the command line (``python -m seizure``) both use
+this package, so training and prediction behave the same everywhere.
+"""
+
+from .data import N_FEATURES, load_dataset, train_test_split_by_recording
+from .models import MODELS
+from .predict import load_patient_csv, predict
+from .training import evaluate, load_model, save_model, train
+
+__all__ = [
+    "N_FEATURES",
+    "MODELS",
+    "load_dataset",
+    "train_test_split_by_recording",
+    "load_patient_csv",
+    "predict",
+    "train",
+    "evaluate",
+    "save_model",
+    "load_model",
+]
