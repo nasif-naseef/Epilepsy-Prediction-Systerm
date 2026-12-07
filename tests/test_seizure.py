@@ -19,6 +19,7 @@ from seizure import (
 )
 from seizure.__main__ import main as cli
 from seizure.data import FEATURE_COLUMNS
+from seizure.edf import Channel, channel_labels, pick_channel, read_edf, write_edf
 from seizure.events import event_metrics, segment_numbers, stream_order
 from seizure.features import EEGFeatures
 from seizure.models import PrefitMajorityVote
@@ -344,6 +345,85 @@ def test_segment_numbers(small_dataset, tmp_path):
     plain = tmp_path / "plain.csv"
     pd.read_csv(small_dataset).drop(columns="Unnamed").to_csv(plain, index=False)
     assert (segment_numbers(plain) == 1).all()
+
+
+# EDF files ------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_channel_edf(tmp_path):
+    rng = np.random.default_rng(1)
+    eeg = rng.normal(0, 40, 256 * 10)
+    ecg = np.sin(np.arange(100 * 10) / 5) * 800
+    path = tmp_path / "two.edf"
+    write_edf(path, [Channel("Fp1-F7", 256, "uV", eeg), Channel("ECG", 100, "uV", ecg)])
+    return path, eeg, ecg
+
+
+def test_edf_round_trip(two_channel_edf):
+    path, eeg, ecg = two_channel_edf
+    channels = read_edf(path)
+    assert [(c.label, c.sampling_rate, c.unit) for c in channels] == [
+        ("Fp1-F7", 256, "uV"),
+        ("ECG", 100, "uV"),
+    ]
+    resolution = np.ptp(eeg) / 65535
+    assert np.abs(channels[0].samples - eeg).max() <= resolution
+    assert np.abs(channels[1].samples - ecg).max() <= np.ptp(ecg) / 65535
+    assert channel_labels(path) == ["Fp1-F7", "ECG"]
+
+
+def test_pick_channel(two_channel_edf):
+    channels = read_edf(two_channel_edf[0])
+    assert pick_channel(channels).label == "Fp1-F7"
+    assert pick_channel(channels, "ecg").label == "ECG"
+    assert pick_channel(channels, "2").label == "ECG"
+    with pytest.raises(ValueError, match="this file has: Fp1-F7, ECG"):
+        pick_channel(channels, "Cz")
+
+
+def test_bad_edf_files_are_rejected(two_channel_edf, tmp_path):
+    data = two_channel_edf[0].read_bytes()
+    cases = {
+        "short.edf": data[:100],
+        "truncated.edf": data[:-1000],
+        "discontinuous.edf": data[:192] + b"EDF+D" + data[197:],
+        "garbage.edf": b"x" * 1000,
+    }
+    for name, content in cases.items():
+        (tmp_path / name).write_bytes(content)
+        with pytest.raises(ValueError):
+            read_edf(tmp_path / name)
+
+
+def test_analyze_edf_matches_csv(small_dataset, tmp_path):
+    model, _, _ = train("rf", small_dataset, tmp_path, log=lambda _: None)
+    csv = analyze(model, "Input/Continuous_example.csv")
+    edf = analyze(model, "Input/Continuous_example.edf", sampling_rate=999)  # rate comes from the file
+    assert edf.channel == "EEG" and edf.sampling_rate == 256 and edf.continuous
+    assert edf.seconds == csv.seconds == 69
+    assert edf.results == csv.results
+    assert csv.channel is None
+    with pytest.raises(ValueError, match="only be chosen in EDF"):
+        analyze(model, "Input/Continuous_example.csv", channel="EEG")
+
+
+def test_cli_predicts_several_files_with_summary(capsys, tmp_path, two_channel_edf):
+    summary = tmp_path / "summary.csv"
+    files = ["Input/Patient1.csv", "Input/Continuous_example.edf", "missing.csv"]
+    assert cli(["predict", *files, "--model", "gb", "--summary", str(summary)]) == 1
+    out = capsys.readouterr()
+    assert "== Input/Patient1.csv ==" in out.out and "Channel EEG at 256 Hz" in out.out
+    assert "2 of 3 recordings show seizure activity; 1 could not be analysed." in out.out
+    table = pd.read_csv(summary)
+    assert list(table.file) == files
+    assert list(table.seconds[:2]) == [5, 69] and list(table.first_onset_s[:2]) == [0, 23]
+    assert table.error.isna().tolist() == [True, True, False]
+
+    assert cli(["predict", str(two_channel_edf[0]), "--model", "gb", "--channel", "ECG"]) == 0
+    assert "Channel ECG at 100 Hz" in capsys.readouterr().out
+    assert cli(["predict", str(two_channel_edf[0]), "--model", "gb", "--channel", "Cz"]) == 1
+    assert "this file has: Fp1-F7, ECG" in capsys.readouterr().err
 
 
 # Analysis (shared by the GUI and exports) ----------------------------------

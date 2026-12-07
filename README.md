@@ -28,14 +28,19 @@ pip install -e ".[test]"        # dependencies are listed in pyproject.toml
 1. **Model** (left, top): pick a model. Its scores on held-out recordings are
    shown. Untrained models can be trained in the background, with a progress
    indicator; **Load model file…** opens other saved models.
-2. **Recording** (left, bottom): **Open recording…** (Ctrl+O) or **Try the
-   example recording**. For single-column recordings, set the sampling rate
-   and smoothing; changing either re-runs the analysis.
+2. **Recording** (left, bottom): **Open recording…** (Ctrl+O) opens a CSV or
+   EDF file, or use **Try the example recording**. For single-column CSV
+   recordings, set the sampling rate; EDF files state their own, and a
+   **Channel** choice appears when they hold several signals. Changing the
+   rate, smoothing, threshold or channel re-runs the analysis.
 3. **Results** (right): a verdict banner, duration and seizure-time totals,
    and an interactive chart: EEG with seizure-like seconds shaded, the score
    per second below it, and zoom and pan in the toolbar. The **episode table**
    lists each seizure-like episode with its start, end, duration and scores;
    click one to zoom the chart to it.
+
+The app remembers the model, smoothing, threshold and last folder between
+runs (in `~/.config/epilepsy-prediction-system/`, or `%APPDATA%` on Windows).
 
 Export per-second results with **Export CSV…** (Ctrl+E), or save the chart
 with Ctrl+S. **Help → Reading the results** explains the scores. Analysis
@@ -56,6 +61,8 @@ python -m seizure report                   # charts + reports/report.md comparin
 python -m seizure predict Input/Patient1.csv --model ensemble
 python -m seizure predict Input/Continuous_example.csv --model gb --plot chart.png
 python -m seizure predict my_recording.csv --sampling-rate 256    # resampled to 178 Hz
+python -m seizure predict night.edf --channel T3-T5               # EDF: pick a channel
+python -m seizure predict Input/*.csv --summary summary.csv       # several files, one row each
 ```
 
 After `pip install -e .`, `seizure` works in place of `python -m seizure`.
@@ -168,7 +175,7 @@ it, and retrain if needed.
 
 ## Input format
 
-Two CSV layouts are accepted:
+Three layouts are accepted:
 
 - **Segments:** one row per one-second segment of 178 samples (178 Hz),
   either in columns `X1`…`X178` (extra columns are ignored) or as exactly 178
@@ -179,6 +186,13 @@ Two CSV layouts are accepted:
   and cut into one-second segments; a trailing partial second is dropped.
   `Input/Continuous_example.csv` is 69 seconds: two non-seizure recordings
   with a seizure recording between them (0:23–0:46).
+- **EDF / EDF+:** the standard export format of EEG systems. The sampling
+  rate comes from the file; `--channel` (or the app's *Channel* box) picks
+  one signal by name or number, by default the first. Annotations are
+  ignored, and discontinuous EDF+ files are refused.
+  `Input/Continuous_example.edf` is the continuous example at 256 Hz.
+  Opening clinical EEG does not make the models suitable for it: they were
+  trained on one research dataset (see *Robustness to other equipment*).
 
 All examples come from the quarter of recordings the saved models were not
 trained on, so their results are a fair demonstration.

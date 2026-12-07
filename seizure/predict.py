@@ -2,6 +2,7 @@
 
 import math
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -47,6 +48,33 @@ def load_patient_csv(path, sampling_rate=SAMPLING_RATE):
             f"(X1..X{N_FEATURES}) or a single column holding a continuous signal"
         )
     return _validated(data, path)
+
+
+def is_edf(path):
+    return Path(path).suffix.lower() in (".edf", ".edf+")
+
+
+def load_recording(path, sampling_rate=SAMPLING_RATE, channel=None):
+    """One-second segments from a CSV (see :func:`load_patient_csv`) or an EDF file.
+
+    For EDF the sampling rate comes from the file and ``channel`` picks the
+    signal by name or number (default: the first). The segments' ``attrs``
+    record the ``sampling_rate`` used and, for EDF, the ``channel`` label.
+    """
+    if is_edf(path):
+        from .edf import pick_channel, read_edf
+
+        picked = pick_channel(read_edf(path), channel)
+        segments = segment_signal(picked.samples, picked.sampling_rate)
+        segments.attrs.update(sampling_rate=picked.sampling_rate, channel=picked.label)
+        return segments
+    if channel not in (None, ""):
+        raise ValueError("Channels can only be chosen in EDF files; a CSV holds a single signal")
+    if pd.read_csv(path, nrows=1).shape[1] != 1:
+        sampling_rate = SAMPLING_RATE  # segment files are always 178 Hz
+    segments = load_patient_csv(path, sampling_rate)
+    segments.attrs["sampling_rate"] = sampling_rate
+    return segments
 
 
 def _single_column(path, data):

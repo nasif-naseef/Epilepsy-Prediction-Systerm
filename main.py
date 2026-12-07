@@ -8,6 +8,8 @@ green LED (GPIO 23) otherwise.
 """
 
 import contextlib
+import json
+import os
 import queue
 import threading
 import tkinter as tk
@@ -20,8 +22,9 @@ from matplotlib.figure import Figure
 
 from seizure import DISCLAIMER, MODELS, analyze, format_clock, plot_recording, train
 from seizure.data import PROJECT_ROOT
+from seizure.edf import channel_labels
 from seizure.leds import Leds
-from seizure.predict import DEFAULT_SMOOTHING, DEFAULT_THRESHOLD
+from seizure.predict import DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, is_edf
 from seizure.training import MODEL_DIR, load_model_info, model_path
 
 EXAMPLE = PROJECT_ROOT / "Input" / "Continuous_example.csv"
@@ -46,9 +49,29 @@ C = {
 }
 
 
+def settings_path():
+    """Where the app remembers its settings between runs."""
+    if os.environ.get("SEIZURE_SETTINGS"):
+        return Path(os.environ["SEIZURE_SETTINGS"])
+    base = os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "epilepsy-prediction-system" / "settings.json"
+
+
+def load_settings():
+    try:
+        settings = json.loads(settings_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
 class App:
     def __init__(self, root):
         self.root = root
+        self.settings = load_settings()
+        self.recording_dir = self.settings.get("recording_dir")
+        if not (isinstance(self.recording_dir, str) and Path(self.recording_dir).is_dir()):
+            self.recording_dir = str(PROJECT_ROOT / "Input")
         self.events = queue.Queue()
         self.leds = Leds()
         self.model = None
@@ -72,7 +95,12 @@ class App:
         self._bind_keys()
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(50, self._poll)
-        self.select_model(DEFAULT_MODEL)
+        if self.settings.get("smoothing") in SMOOTHING_CHOICES:
+            self.smoothing.set(self.settings["smoothing"])
+        if self.settings.get("threshold") in THRESHOLD_CHOICES:
+            self.threshold.set(self.settings["threshold"])
+        model_id = self.settings.get("model")
+        self.select_model(model_id if model_id in MODELS else DEFAULT_MODEL)
 
     # ------------------------------------------------------------------ look
 
@@ -268,7 +296,7 @@ class App:
         grid.columnconfigure(0, weight=1)
         ttk.Label(grid, text="Sampling rate (Hz)", style="Card.TLabel").grid(row=0, column=0, sticky="w")
         self.sampling_rate = tk.StringVar(value="178")
-        rate = ttk.Spinbox(grid, from_=1, to=20000, textvariable=self.sampling_rate, width=8)
+        rate = self.rate_box = ttk.Spinbox(grid, from_=1, to=20000, textvariable=self.sampling_rate, width=8)
         rate.configure(command=self._settings_changed)
         rate.grid(row=0, column=1, sticky="e", pady=2)
         rate.bind("<Return>", lambda _e: self._settings_changed())
@@ -283,9 +311,19 @@ class App:
         threshold = ttk.Spinbox(grid, values=THRESHOLD_CHOICES, textvariable=self.threshold, width=8)
         threshold.configure(state="readonly", wrap=False, command=self._settings_changed)
         threshold.grid(row=2, column=1, sticky="e", pady=2)
+        # Only shown for EDF files, which can hold several signals.
+        self.channel_label = ttk.Label(grid, text="Channel", style="Card.TLabel")
+        self.channel_label.grid(row=3, column=0, sticky="w")
+        self.channel = tk.StringVar()
+        self.channel_box = ttk.Combobox(grid, textvariable=self.channel, state="readonly", width=12)
+        self.channel_box.grid(row=3, column=1, sticky="e", pady=2)
+        self.channel_box.bind("<<ComboboxSelected>>", lambda _e: self._settings_changed())
+        self.channel_label.grid_remove()
+        self.channel_box.grid_remove()
         self._muted(
             card,
-            "Rate and smoothing apply to single-column recordings; smoothing hides one-second "
+            "Rate and smoothing apply to continuous recordings (EDF files give their own rate); "
+            "smoothing hides one-second "
             "blips (1 = off). A lower threshold catches more seizures but raises more false alarms.",
         ).pack(anchor="w", pady=(8, 0))
 
@@ -296,7 +334,7 @@ class App:
         ttk.Label(inner, text="No recording analysed yet", style="Section.TLabel").pack()
         ttk.Label(
             inner,
-            text="Choose a trained model, then open an EEG recording (CSV).\n"
+            text="Choose a trained model, then open an EEG recording (CSV or EDF).\n"
             "Every second is classified, and seizure-like episodes are listed here.",
             style="Muted.TLabel",
             justify="center",
@@ -495,16 +533,38 @@ class App:
     def open_recording(self):
         path = filedialog.askopenfilename(
             title="Open EEG recording",
-            initialdir=PROJECT_ROOT / "Input",
-            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            initialdir=self.recording_dir,
+            filetypes=[
+                ("EEG recordings", "*.csv *.edf"),
+                ("CSV files", "*.csv"),
+                ("EDF files", "*.edf"),
+                ("All files", "*.*"),
+            ],
         )
         if path:
-            self.recording = path
-            self.reanalyze()
+            self.recording_dir = str(Path(path).parent)
+            self._set_recording(path)
 
     def open_example(self):
         self.sampling_rate.set("178")
-        self.recording = str(EXAMPLE)
+        self._set_recording(str(EXAMPLE))
+
+    def _set_recording(self, path):
+        """Open ``path``; for EDF files, offer its channels and use its own sampling rate."""
+        labels = []
+        if is_edf(path):
+            try:
+                labels = channel_labels(path)
+            except (OSError, ValueError) as exc:
+                self._set_status("Could not open recording")
+                messagebox.showerror("Could not analyse recording", str(exc))
+                return
+        self.recording = path
+        self.channel_box.config(values=labels)
+        self.channel.set(labels[0] if labels else "")
+        for widget in (self.channel_label, self.channel_box):
+            widget.grid() if len(labels) > 1 else widget.grid_remove()
+        self.rate_box.state(["disabled"] if labels else ["!disabled"])
         self.reanalyze()
 
     def _settings_changed(self):
@@ -534,12 +594,13 @@ class App:
         model, path, model_name = self.model, self.recording, self.model_name
         smoothing = int(self.smoothing.get())
         threshold = float(self.threshold.get())
+        channel = self.channel.get() or None
         self._set_status(f"Analysing {name}…")
 
         def work():
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                return analyze(model, path, rate, smoothing, threshold)
+                return analyze(model, path, rate, smoothing, threshold, channel)
 
         def done(analysis):
             if path == self.recording and model is self.model:  # else superseded
@@ -555,7 +616,9 @@ class App:
 
     def _show(self, a, model_name):
         name = Path(a.source).name
-        if a.continuous:
+        if a.channel is not None:
+            layout = f"EDF channel {a.channel}, {a.sampling_rate:g} Hz"
+        elif a.continuous:
             layout = f"continuous signal, {a.sampling_rate:g} Hz"
         else:
             layout = f"{a.seconds} separate segment{'s' * (a.seconds != 1)}"
@@ -683,8 +746,22 @@ class App:
 
     def close(self):
         """Switch the LEDs off, release the GPIO pins and close the window."""
+        self.save_settings()
         self.leds.close()
         self.root.destroy()
+
+    def save_settings(self):
+        """Remember the model and settings for next time; failure to save is not an error."""
+        settings = {
+            "model": self.model_id if self.model_id in MODELS else self.settings.get("model"),
+            "smoothing": self.smoothing.get(),
+            "threshold": self.threshold.get(),
+            "recording_dir": self.recording_dir,
+        }
+        path = settings_path()
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(settings, indent=2))
 
     def _set_status(self, text):
         self.status.config(text=text)

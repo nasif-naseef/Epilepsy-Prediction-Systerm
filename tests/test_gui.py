@@ -3,10 +3,12 @@
 On a headless machine run them under a virtual display: ``xvfb-run python -m pytest``.
 """
 
+import gc
 import os
 import shutil
 import time
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -15,13 +17,26 @@ if os.name != "nt" and not os.environ.get("DISPLAY"):
     pytest.skip("no display (try xvfb-run)", allow_module_level=True)
 
 import main  # noqa: E402
+from seizure.edf import Channel, write_edf  # noqa: E402
 from seizure.training import model_path  # noqa: E402
 
 EXAMPLE = "Input/Continuous_example.csv"
 
 
+@pytest.fixture(autouse=True)
+def collect_tk_objects():
+    """Free each test's Tk objects on the main thread.
+
+    Otherwise a later test's background thread may garbage-collect them, and
+    Tk calls from another thread can hang.
+    """
+    yield
+    gc.collect()
+
+
 @pytest.fixture
-def app(monkeypatch):
+def app(monkeypatch, tmp_path):
+    monkeypatch.setenv("SEIZURE_SETTINGS", str(tmp_path / "settings.json"))
     shown = []
 
     def record(kind):
@@ -253,7 +268,8 @@ def test_failing_callback_does_not_stop_later_results(app):
     assert app.view.winfo_ismapped()
 
 
-def test_close_releases_leds(monkeypatch):
+def test_close_releases_leds_and_saves_settings(monkeypatch, tmp_path):
+    monkeypatch.setenv("SEIZURE_SETTINGS", str(tmp_path / "settings.json"))
     closed = []
     root = tk.Tk()
     application = main.App(root)
@@ -261,6 +277,7 @@ def test_close_releases_leds(monkeypatch):
     monkeypatch.setattr(application.leds, "close", lambda: closed.append(True))
     application.close()
     assert closed == [True]
+    assert '"model": "gb"' in (tmp_path / "settings.json").read_text()
 
 
 def test_threshold_setting_reanalyses(app):
@@ -271,3 +288,57 @@ def test_threshold_setting_reanalyses(app):
     app._settings_changed()
     wait(app)
     assert app.analysis.threshold == 0.9
+
+
+def test_edf_recording_with_channel_choice(app, monkeypatch, tmp_path):
+    eeg = pd.read_csv(EXAMPLE).eeg.to_numpy(dtype=float)
+    path = tmp_path / "two.edf"
+    write_edf(path, [Channel("ECG", 178, "uV", np.zeros_like(eeg) + 5), Channel("Fp1", 178, "uV", eeg)])
+    choose(monkeypatch, path)
+    app.open_recording()
+    wait(app)
+    assert app.channel_box.winfo_ismapped() and app.channel.get() == "ECG"
+    assert "disabled" in app.rate_box.state()  # EDF files state their own rate
+    assert "EDF channel ECG, 178 Hz" in app.file_info.cget("text")
+    assert app.analysis.seizure_seconds == 0
+
+    app.channel.set("Fp1")
+    app.channel_box.event_generate("<<ComboboxSelected>>")
+    wait(app)
+    assert app.analysis.channel == "Fp1" and app.analysis.seizure_seconds == 23
+
+    app.open_example()  # back to a CSV: no channel choice, rate editable again
+    wait(app)
+    assert not app.channel_box.winfo_ismapped() and "disabled" not in app.rate_box.state()
+    assert app.analysis.channel is None
+
+
+def test_settings_are_remembered(app, tmp_path):
+    app.threshold.set("0.30")
+    app.smoothing.set("5")
+    app.recording_dir = str(tmp_path)
+    app.select_model("rf")
+    wait(app)
+    app.save_settings()
+
+    root = tk.Tk()
+    try:
+        again = main.App(root)
+        wait(again)
+        assert again.model_id == "rf" and again.threshold.get() == "0.30"
+        assert again.smoothing.get() == "5" and again.recording_dir == str(tmp_path)
+    finally:
+        root.destroy()
+
+    (tmp_path / "settings.json").write_text("{not json")
+    assert main.load_settings() == {}
+    bad = '{"model": "nope", "threshold": "7", "recording_dir": "/no/such"}'
+    (tmp_path / "settings.json").write_text(bad)
+    root = tk.Tk()
+    try:
+        fallback = main.App(root)
+        wait(fallback)
+        assert fallback.model_id == "gb" and fallback.threshold.get() == "0.50"
+        assert fallback.recording_dir.endswith("Input")
+    finally:
+        root.destroy()

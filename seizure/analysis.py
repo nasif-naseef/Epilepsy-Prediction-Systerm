@@ -10,7 +10,7 @@ from .predict import (
     DEFAULT_SMOOTHING,
     DEFAULT_THRESHOLD,
     decide,
-    load_patient_csv,
+    load_recording,
     seizure_intervals,
     seizure_scores,
 )
@@ -45,6 +45,11 @@ class Analysis:
         return bool(self.segments.attrs.get("continuous"))
 
     @property
+    def channel(self):
+        """The EDF channel analysed, or None for CSV files."""
+        return self.segments.attrs.get("channel")
+
+    @property
     def seconds(self):
         return len(self.results)
 
@@ -69,19 +74,32 @@ class Analysis:
 
 
 def analyze(
-    model, path, sampling_rate=SAMPLING_RATE, smoothing=DEFAULT_SMOOTHING, threshold=DEFAULT_THRESHOLD
+    model,
+    path,
+    sampling_rate=SAMPLING_RATE,
+    smoothing=DEFAULT_SMOOTHING,
+    threshold=DEFAULT_THRESHOLD,
+    channel=None,
 ):
     """Load ``path``, classify every second and group seizure seconds into episodes.
 
-    ``sampling_rate`` applies to single-column signals only; files of
-    178-sample segments are always read at 178 Hz.
+    ``sampling_rate`` applies to single-column CSV signals only: files of
+    178-sample segments are always 178 Hz, and EDF files state their own
+    rate. ``channel`` picks the EDF signal (name or number, default first).
     """
-    if pd.read_csv(path, nrows=1).shape[1] != 1:
-        sampling_rate = SAMPLING_RATE
-    segments = load_patient_csv(path, sampling_rate)
+    segments = load_recording(path, sampling_rate, channel)
     scores = seizure_scores(model, segments)
     results = decide(scores, segments, smoothing, threshold)
     episodes = [
         Episode(a, b, max(scores[a:b]), sum(scores[a:b]) / (b - a)) for a, b in seizure_intervals(results)
     ]
-    return Analysis(str(Path(path)), segments, results, scores, sampling_rate, smoothing, threshold, episodes)
+    return Analysis(
+        str(Path(path)),
+        segments,
+        results,
+        scores,
+        segments.attrs["sampling_rate"],
+        smoothing,
+        threshold,
+        episodes,
+    )

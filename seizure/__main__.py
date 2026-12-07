@@ -3,18 +3,30 @@
 python -m seizure train rf            train, save and score on held-out recordings
 python -m seizure evaluate rf         5-fold cross-validation by recording
 python -m seizure report              charts and report.md comparing all models
-python -m seizure predict FILE.csv    classify each segment of a patient record
+python -m seizure predict FILE...    classify each second of CSV or EDF recordings
 python -m seizure monitor             classify a live sample stream second by second
 """
 
 import argparse
 import contextlib
+import csv
 import sys
 
 from .data import DEFAULT_DATASET
 from .models import MODELS
 from .predict import DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, DISCLAIMER, format_clock
 from .training import cross_validate, load_model, model_path, train
+
+SUMMARY_COLUMNS = [
+    "file",
+    "channel",
+    "seconds",
+    "seizure_seconds",
+    "episodes",
+    "first_onset_s",
+    "peak_score",
+    "error",
+]
 
 
 def main(argv=None):
@@ -46,11 +58,18 @@ def main(argv=None):
     )
     p_rep.add_argument("--dataset", default=DEFAULT_DATASET, help="training CSV")
 
-    p_pred = sub.add_parser("predict", help="classify each second of a patient CSV")
-    p_pred.add_argument("csv", help="178-column segments, or a single-column continuous signal")
+    p_pred = sub.add_parser("predict", help="classify each second of one or more recordings")
+    p_pred.add_argument(
+        "files",
+        nargs="+",
+        metavar="FILE",
+        help="CSV (178-column segments or a single-column signal) or EDF recording",
+    )
+    p_pred.add_argument("--channel", help="EDF channel to analyse, by name or number (default: the first)")
+    p_pred.add_argument("--summary", metavar="CSV", help="write one row per file to this CSV")
     p_pred.add_argument("--model", default="rf", help="model id or path to a .joblib file")
     p_pred.add_argument(
-        "--sampling-rate", type=float, default=178, help="Hz, for single-column signals (default 178)"
+        "--sampling-rate", type=float, default=178, help="Hz, for single-column CSV signals (default 178)"
     )
     p_pred.add_argument(
         "--smoothing",
@@ -117,14 +136,57 @@ def main(argv=None):
     if args.command == "monitor":
         return _monitor(model, args)
 
+    if args.plot and len(args.files) > 1:
+        parser.error("--plot works with a single file")
+    rows, failed = [], 0
+    for i, path in enumerate(args.files):
+        if len(args.files) > 1:
+            print(("\n" if i else "") + f"== {path} ==")
+        a, error = _predict_one(model, path, args)
+        if a is None:
+            failed += 1
+            rows.append(dict.fromkeys(SUMMARY_COLUMNS, "") | {"file": path, "error": error})
+            continue
+        rows.append(
+            {
+                "file": path,
+                "channel": a.channel or "",
+                "seconds": a.seconds,
+                "seizure_seconds": a.seizure_seconds,
+                "episodes": len(a.episodes),
+                "first_onset_s": a.episodes[0].start if a.episodes else "",
+                "peak_score": round(a.peak_score, 4),
+                "error": "",
+            }
+        )
+    if args.summary:
+        with open(args.summary, "w", newline="") as f:
+            writer = csv.DictWriter(f, SUMMARY_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"Summary saved to {args.summary}")
+    if len(args.files) > 1:
+        flagged = sum(1 for r in rows if r.get("episodes"))
+        print(f"\n{flagged} of {len(args.files)} recordings show seizure activity" +
+              (f"; {failed} could not be analysed." if failed else "."))  # fmt: skip
+    print(DISCLAIMER)
+    return 1 if failed else 0
+
+
+def _predict_one(model, path, args):
     from .analysis import analyze
 
     try:
-        a = analyze(model, args.csv, args.sampling_rate, args.smoothing, args.threshold)
+        a = analyze(model, path, args.sampling_rate, args.smoothing, args.threshold, args.channel)
     except (OSError, ValueError) as exc:
-        print(f"Cannot analyse {args.csv}: {exc}", file=sys.stderr)
-        return 1
-    if not a.continuous and args.sampling_rate != a.sampling_rate:
+        print(f"Cannot analyse {path}: {exc}", file=sys.stderr)
+        return None, str(exc)
+    if a.channel is not None:
+        print(f"Channel {a.channel} at {a.sampling_rate:g} Hz")
+        if args.sampling_rate != 178:
+            print("Note: EDF files state their own sampling rate; --sampling-rate is ignored.",
+                  file=sys.stderr)  # fmt: skip
+    elif not a.continuous and args.sampling_rate != a.sampling_rate:
         print("Note: --sampling-rate only applies to single-column signals; segment files are 178 Hz.",
               file=sys.stderr)  # fmt: skip
 
@@ -144,8 +206,7 @@ def main(argv=None):
 
         plot_recording(a.segments, a.results, a.scores).savefig(args.plot, dpi=150)
         print(f"Chart saved to {args.plot}")
-    print(DISCLAIMER)
-    return 0
+    return a, ""
 
 
 def _load(model):

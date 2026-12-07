@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.signal import resample_poly
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -22,6 +23,7 @@ from seizure.data import (  # noqa: E402
     load_dataset,
     train_test_split_by_recording,
 )
+from seizure.edf import Channel, write_edf  # noqa: E402
 
 INPUT = PROJECT_ROOT / "Input"
 SEGMENTS_PER_PATIENT = 5
@@ -58,6 +60,11 @@ def main():
     signal = np.concatenate([recordings[r][1].to_numpy().ravel() for r in parts])
     pd.DataFrame({"eeg": signal.astype(int)}).to_csv(INPUT / "Continuous_example.csv", index=False)
     print(f"Continuous_example.csv: recordings {', '.join(parts)} ({len(signal) // 178} s)")
+
+    # The same signal as an EDF file at 256 Hz, a common EEG export rate.
+    resampled = resample_poly(signal.astype(float), 256, 178)
+    write_edf(INPUT / "Continuous_example.edf", [Channel("EEG", 256, "uV", resampled)])
+    print("Continuous_example.edf: the same signal at 256 Hz")
 
 
 if __name__ == "__main__":
