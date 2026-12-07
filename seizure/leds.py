@@ -27,3 +27,17 @@ class Leds:
         if self.gpio:
             self.gpio.output(self.RED, seizure)
             self.gpio.output(self.GREEN, not seizure)
+
+    def close(self):
+        """Switch both LEDs off and release the pins (safe to call twice)."""
+        if self.gpio:
+            for pin in (self.GREEN, self.RED):
+                self.gpio.output(pin, self.gpio.LOW)
+            self.gpio.cleanup((self.GREEN, self.RED))
+            self.gpio = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

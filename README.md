@@ -70,6 +70,22 @@ held-out recordings this cut false alarm episodes by about 40% and slightly
 raised both sensitivity and specificity. It also hides seizure activity
 lasting less than 2 seconds.
 
+**Alert threshold.** A second counts as seizure when its score is above 0.5
+(`--threshold`, or *Alert threshold* in the app). Lower values catch more
+seizure seconds and raise more false alarms. For Gradient Boosting over the
+joined held-out recordings:
+
+| Threshold | Sensitivity | Specificity | False alarms / hour |
+|---:|---:|---:|---:|
+| 0.3 | 97.1% | 98.6% | 12.9 |
+| 0.5 | 96.3% | 98.9% | 10.2 |
+| 0.7 | 94.7% | 99.2% | 7.4 |
+
+False alarms count detected episodes, after 3-second smoothing, that contain
+no seizure second. The recordings are only 23 seconds long and are joined
+artificially, so use these figures to compare settings, not as an estimate
+for a real patient.
+
 ### Live monitoring
 
 `monitor` reads samples as they arrive, one per line (or comma-separated),
@@ -118,8 +134,9 @@ saves the model together with its scores on the remaining quarter. The GUI
 shows those scores when you load a saved model.
 
 **[Evaluation report](reports/report.md)** (`python -m seizure report`):
-ROC and precision-recall curves, confusion matrices, feature importance and
-robustness checks.
+ROC and precision-recall curves, confusion matrices, seizure-level results
+(seizures caught, false alarms per hour, alert delay, live and offline), the
+threshold trade-off, feature importance and robustness checks.
 
 ### How models are evaluated
 
@@ -155,13 +172,18 @@ Two CSV layouts are accepted:
 
 - **Segments:** one row per one-second segment of 178 samples (178 Hz),
   either in columns `X1`…`X178` (extra columns are ignored) or as exactly 178
-  unnamed columns. Examples: `Input/Patient1.csv` to `Patient4.csv`.
+  unnamed columns. Examples: `Input/Patient1.csv` to `Patient4.csv`, five
+  consecutive seconds each (1 and 4 seizure, 2 and 3 non-seizure).
 - **Continuous signal:** a single column of samples of any length, with or
   without a header. It is resampled from the given sampling rate to 178 Hz
   and cut into one-second segments; a trailing partial second is dropped.
   `Input/Continuous_example.csv` is 69 seconds: two non-seizure recordings
-  with a seizure recording between them (0:23–0:46), all from the quarter of
-  recordings the saved models were not trained on.
+  with a seizure recording between them (0:23–0:46).
+
+All examples come from the quarter of recordings the saved models were not
+trained on, so their results are a fair demonstration.
+`scripts/make_examples.py` regenerates them, and a test checks that they stay
+out of the training data.
 
 Files with missing, non-numeric or infinite values are rejected with the
 position of the first bad value. A wrong sampling rate shifts every timestamp

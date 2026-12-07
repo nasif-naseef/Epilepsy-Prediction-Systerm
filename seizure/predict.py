@@ -102,20 +102,40 @@ def _validated(data, source):
 
 
 DEFAULT_SMOOTHING = 3
+DEFAULT_THRESHOLD = 0.5
 
 
-def predict(model, segments, smoothing=DEFAULT_SMOOTHING):
+def classify(scores, threshold=DEFAULT_THRESHOLD):
+    """0/1 per score: 1 when the seizure score is above ``threshold``.
+
+    At the default 0.5 this equals each model's own ``predict()``. A lower
+    threshold catches more seizures at the cost of more false alarms (see the
+    threshold table in the evaluation report).
+    """
+    if not 0 < threshold < 1:
+        raise ValueError("The threshold must be between 0 and 1")
+    return [int(s > threshold) for s in scores]
+
+
+def predict(model, segments, smoothing=DEFAULT_SMOOTHING, threshold=DEFAULT_THRESHOLD):
     """Return one 0/1 prediction per segment (1 = seizure activity).
 
-    For continuous recordings (from a single-column signal) each prediction
-    is the majority over a ``smoothing``-second window centred on it. That
-    removes isolated one-second blips: in cross-validation over joined
-    held-out recordings, a 3-second window cut false alarm episodes by about
-    40% and slightly raised both sensitivity and specificity. It also
-    removes seizure activity shorter than ``smoothing // 2 + 1`` seconds.
-    ``smoothing=1`` turns it off. Separate segments are never smoothed.
+    A segment counts as seizure when its score (:func:`seizure_scores`) is
+    above ``threshold``. For continuous recordings (from a single-column
+    signal) each prediction is then the majority over a ``smoothing``-second
+    window centred on it. That removes isolated one-second blips: in
+    cross-validation over joined held-out recordings, a 3-second window cut
+    false alarm episodes by about 40% and slightly raised both sensitivity
+    and specificity. It also removes seizure activity shorter than
+    ``smoothing // 2 + 1`` seconds. ``smoothing=1`` turns it off. Separate
+    segments are never smoothed.
     """
-    raw = [int(p) for p in model.predict(segments)]
+    return decide(seizure_scores(model, segments), segments, smoothing, threshold)
+
+
+def decide(scores, segments, smoothing=DEFAULT_SMOOTHING, threshold=DEFAULT_THRESHOLD):
+    """Predictions from already computed scores (see :func:`predict`)."""
+    raw = classify(scores, threshold)
     if segments.attrs.get("continuous"):
         return smooth(raw, smoothing)
     return raw

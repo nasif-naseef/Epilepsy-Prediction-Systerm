@@ -13,15 +13,7 @@ import sys
 
 from .data import DEFAULT_DATASET
 from .models import MODELS
-from .predict import (
-    DEFAULT_SMOOTHING,
-    DISCLAIMER,
-    format_clock,
-    load_patient_csv,
-    predict,
-    seizure_intervals,
-    seizure_scores,
-)
+from .predict import DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, DISCLAIMER, format_clock
 from .training import cross_validate, load_model, model_path, train
 
 
@@ -67,6 +59,13 @@ def main(argv=None):
         metavar="SECONDS",
         help="majority window for single-column signals, odd; 1 = off (default 3)",
     )
+    p_pred.add_argument(
+        "--threshold",
+        type=float,
+        default=DEFAULT_THRESHOLD,
+        help="seizure score above which a second counts as seizure (default 0.5; lower catches "
+        "more seizures but raises more false alarms)",
+    )
     p_pred.add_argument("--all", action="store_true", help="list every segment, not only seizure intervals")
     p_pred.add_argument("--plot", metavar="PNG", help="save a chart of the recording")
 
@@ -80,6 +79,13 @@ def main(argv=None):
         default=DEFAULT_SMOOTHING,
         metavar="SECONDS",
         help="majority over the last N seconds; 1 = off (default 3)",
+    )
+    p_mon.add_argument(
+        "--threshold",
+        type=float,
+        default=DEFAULT_THRESHOLD,
+        help="seizure score above which a second counts as seizure (default 0.5; lower catches "
+        "more seizures but raises more false alarms)",
     )
     p_mon.add_argument(
         "--realtime",
@@ -111,31 +117,32 @@ def main(argv=None):
     if args.command == "monitor":
         return _monitor(model, args)
 
-    try:
-        segments = load_patient_csv(args.csv, args.sampling_rate)
-    except (OSError, ValueError) as exc:
-        print(f"Cannot read {args.csv}: {exc}", file=sys.stderr)
-        return 1
-    try:
-        results = predict(model, segments, args.smoothing)
-    except ValueError as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    scores = seizure_scores(model, segments)
+    from .analysis import analyze
 
-    if args.all or len(results) <= 10:
-        for i, (r, score) in enumerate(zip(results, scores, strict=True), 1):
+    try:
+        a = analyze(model, args.csv, args.sampling_rate, args.smoothing, args.threshold)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot analyse {args.csv}: {exc}", file=sys.stderr)
+        return 1
+    if not a.continuous and args.sampling_rate != a.sampling_rate:
+        print("Note: --sampling-rate only applies to single-column signals; segment files are 178 Hz.",
+              file=sys.stderr)  # fmt: skip
+
+    unit = "second" if a.continuous else "segment"
+    if args.all or a.seconds <= 10:
+        for i, (r, score) in enumerate(zip(a.results, a.scores, strict=True), 1):
             label = "seizure activity" if r else "no seizure activity"
-            print(f"segment {i}: {label} (seizure score {score:.2f})")
-    intervals = seizure_intervals(results)
-    print(f"{sum(results)} of {len(results)} one-second segments show seizure activity.")
-    for start, end in intervals:
-        peak = max(scores[start:end])
-        print(f"  seizure activity {format_clock(start)}-{format_clock(end)} (peak score {peak:.2f})")
+            print(f"{unit} {i}: {label} (seizure score {score:.2f})")
+    print(f"{a.seizure_seconds} of {a.seconds} {unit}s show seizure activity.")
+    for ep in a.episodes:
+        print(
+            f"  seizure activity {format_clock(ep.start)}-{format_clock(ep.end)} "
+            f"(peak score {ep.peak_score:.2f})"
+        )
     if args.plot:
         from .plotting import plot_recording
 
-        plot_recording(segments, results, scores).savefig(args.plot, dpi=150)
+        plot_recording(a.segments, a.results, a.scores).savefig(args.plot, dpi=150)
         print(f"Chart saved to {args.plot}")
     print(DISCLAIMER)
     return 0
@@ -173,12 +180,16 @@ def _monitor(model, args):
                 args.realtime,
                 args.verbose,
                 on_change=leds.show if leds else None,
+                threshold=args.threshold,
             )
     except (OSError, ValueError) as exc:
         print(f"Monitoring stopped: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 0
+    finally:
+        if leds:
+            leds.close()
     print(f"Stream ended after {format_clock(seconds)}.", file=sys.stderr)
     return 0
 

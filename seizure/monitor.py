@@ -24,7 +24,7 @@ from scipy.signal import resample_poly
 
 from .data import FEATURE_COLUMNS, N_FEATURES
 from .features import SAMPLING_RATE
-from .predict import DEFAULT_SMOOTHING, format_clock, seizure_scores
+from .predict import DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, classify, format_clock, seizure_scores
 
 
 @dataclass
@@ -38,7 +38,11 @@ class Event:
 class Monitor:
     """Turns a stream of samples into one :class:`Event` per completed second."""
 
-    def __init__(self, model, sampling_rate=SAMPLING_RATE, smoothing=DEFAULT_SMOOTHING):
+    def __init__(
+        self, model, sampling_rate=SAMPLING_RATE, smoothing=DEFAULT_SMOOTHING, threshold=DEFAULT_THRESHOLD
+    ):
+        classify([], threshold)  # validates the threshold
+        self.threshold = threshold
         if smoothing < 1:
             raise ValueError("smoothing must be at least 1 second")
         rate = int(round(sampling_rate))
@@ -70,8 +74,8 @@ class Monitor:
 
         segments = pd.DataFrame(np.vstack(windows), columns=FEATURE_COLUMNS)
         events = []
-        raw_predictions = self.model.predict(segments)
         scores = seizure_scores(self.model, segments)
+        raw_predictions = classify(scores, self.threshold)
         for raw, score in zip(raw_predictions, scores, strict=True):
             self._recent.append(int(raw))
             # Seizure while more than half of the last seconds say so.
@@ -107,6 +111,7 @@ def run(
     verbose=False,
     on_change=None,
     out=None,
+    threshold=DEFAULT_THRESHOLD,
 ):
     """Monitor ``source`` (an iterable of text lines) until it ends.
 
@@ -114,7 +119,7 @@ def run(
     LEDs. Returns the number of seconds classified.
     """
     out = out or sys.stdout
-    monitor = Monitor(model, sampling_rate, smoothing)
+    monitor = Monitor(model, sampling_rate, smoothing, threshold)
     batch = []
     started = time.monotonic()
 

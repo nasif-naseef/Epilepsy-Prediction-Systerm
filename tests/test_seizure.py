@@ -19,6 +19,7 @@ from seizure import (
 )
 from seizure.__main__ import main as cli
 from seizure.data import FEATURE_COLUMNS
+from seizure.events import event_metrics, segment_numbers, stream_order
 from seizure.features import EEGFeatures
 from seizure.models import PrefitMajorityVote
 from seizure.monitor import Monitor, read_samples, run
@@ -225,12 +226,12 @@ def test_cli_predict_continuous(small_dataset, tmp_path, capsys):
         ]
     )
     out = capsys.readouterr().out
-    assert code == 0 and "of 69 one-second segments" in out and png.exists()
+    assert code == 0 and "of 69 seconds show seizure activity" in out and png.exists()
 
 
 def test_cli_predict_unreadable_file(capsys):
     assert cli(["predict", "README.md", "--model", "Classifier/rf.joblib"]) == 1
-    assert "Cannot read" in capsys.readouterr().err
+    assert "Cannot analyse" in capsys.readouterr().err
 
 
 # Smoothing, live monitoring and the evaluation report ---------------------
@@ -306,8 +307,43 @@ def test_build_report(small_dataset, tmp_path):
     )
     text = path.read_text()
     assert "| Random Forest |" in text and "Amplitude scale" in text
+    assert "## Seizure-level results" in text and "### Alert threshold (Random Forest)" in text
     for png in ("curves", "confusion", "importance", "robustness"):
         assert (tmp_path / "rep" / f"{png}.png").exists()
+
+
+def test_event_metrics_counts_seizures_false_alarms_and_delay():
+    y = [0] * 10 + [1] * 5 + [0] * 10 + [1] * 3 + [0] * 3572  # one hour of non-seizure EEG
+    scores = np.zeros(len(y))
+    scores[12:15] = 0.9  # first seizure caught 2 s after onset
+    scores[40:43] = 0.9  # false alarm
+    scores[100] = 0.9  # one-second blip, removed by smoothing
+    m = event_metrics(y, scores, smoothing=3)
+    assert m["seizures"] == 2 and m["detected"] == 0.5
+    assert m["false_alarms_per_hour"] == pytest.approx(1.0, abs=0.01)
+    assert m["median_delay_s"] == 2
+    live = event_metrics(y, scores, smoothing=3, causal=True)
+    assert live["detected"] == 0.5 and live["median_delay_s"] == 3  # the trailing window lags a second
+    assert event_metrics(y, scores, threshold=0.95)["detected"] == 0
+
+
+def test_stream_order_keeps_segments_in_time_order():
+    groups = pd.Series(["a", "b", "a", "b", "a"])
+    positions = pd.Series([3, 2, 1, 1, 2])
+    order = stream_order(groups, positions, random_state=1)
+    assert sorted(order) == list(range(5))
+    for rec in "ab":
+        rows = [i for i in order if groups[i] == rec]
+        assert list(positions[rows]) == sorted(positions[rows])
+        assert np.ptp([list(order).index(i) for i in rows]) == len(rows) - 1  # contiguous
+
+
+def test_segment_numbers(small_dataset, tmp_path):
+    numbers = segment_numbers(small_dataset)
+    assert numbers.between(1, 23).all()
+    plain = tmp_path / "plain.csv"
+    pd.read_csv(small_dataset).drop(columns="Unnamed").to_csv(plain, index=False)
+    assert (segment_numbers(plain) == 1).all()
 
 
 # Analysis (shared by the GUI and exports) ----------------------------------
@@ -325,7 +361,7 @@ def test_analyze_example(small_dataset, tmp_path):
 
 def test_analyze_ignores_sampling_rate_for_segment_files():
     a = analyze(Threshold(), "Input/Patient1.csv", sampling_rate=256)
-    assert not a.continuous and a.sampling_rate == 178 and a.seconds == 1
+    assert not a.continuous and a.sampling_rate == 178 and a.seconds == 5
 
 
 def test_episodes_have_scores(tmp_path):
@@ -342,3 +378,104 @@ def test_long_recordings_are_drawn_as_envelope():
     eeg = fig.axes[0]
     assert not eeg.lines  # no full-resolution line
     assert eeg.collections and len(eeg.collections[0].get_paths()[0].vertices) <= 2 * MAX_POINTS
+
+
+# LEDs ----------------------------------------------------------------------
+
+
+class FakeGPIO:
+    BCM, OUT, LOW = "BCM", "OUT", 0
+
+    def __init__(self):
+        self.levels, self.cleaned = {}, None
+
+    def setmode(self, mode):
+        pass
+
+    def setwarnings(self, flag):
+        pass
+
+    def setup(self, pin, mode, initial):
+        self.levels[pin] = initial
+
+    def output(self, pin, level):
+        self.levels[pin] = int(level)
+
+    def cleanup(self, pins):
+        self.cleaned = pins
+
+
+def test_leds_show_and_release(monkeypatch):
+    import sys
+    import types
+
+    from seizure.leds import Leds
+
+    gpio = FakeGPIO()
+    monkeypatch.setitem(sys.modules, "RPi", types.SimpleNamespace(GPIO=gpio))
+    monkeypatch.setitem(sys.modules, "RPi.GPIO", gpio)
+    with Leds() as leds:
+        leds.show(True)
+        assert gpio.levels == {Leds.GREEN: 0, Leds.RED: 1}
+    assert gpio.levels == {Leds.GREEN: 0, Leds.RED: 0}
+    assert gpio.cleaned == (Leds.GREEN, Leds.RED)
+    leds.close()  # second close is harmless
+
+
+def test_leds_do_nothing_without_gpio(monkeypatch):
+    import sys
+
+    from seizure.leds import Leds
+
+    monkeypatch.setitem(sys.modules, "RPi", None)
+    leds = Leds()
+    leds.show(True)
+    leds.close()
+
+
+def test_example_recordings_are_held_out():
+    """The examples must come from recordings the saved models never trained on."""
+    X, y, groups = load_dataset()
+    X_train, _, _, _ = train_test_split_by_recording(X, y, groups)
+    train_rows = {tuple(row) for row in X_train.to_numpy()}
+    for name in INPUT_FILES:
+        for row in load_patient_csv(f"Input/{name}").to_numpy():
+            assert tuple(row) not in train_rows, name
+    continuous = load_patient_csv("Input/Continuous_example.csv").to_numpy()
+    assert not any(tuple(row) in train_rows for row in continuous)
+
+
+# Decision threshold ----------------------------------------------------------
+
+
+def test_threshold_changes_decisions():
+    from seizure.predict import classify
+
+    assert classify([0.2, 0.5, 0.7]) == [0, 0, 1]
+    assert classify([0.2, 0.5, 0.7], threshold=0.1) == [1, 1, 1]
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        classify([0.5], threshold=1)
+
+
+def test_threshold_reaches_analysis_and_monitor(tmp_path):
+    class Half(Threshold):
+        def predict_proba(self, X):
+            return np.tile([0.4, 0.6], (len(X), 1))  # every second scores 0.6
+
+    path = tmp_path / "s.csv"
+    pd.DataFrame({"eeg": np.zeros(178 * 4)}).to_csv(path, index=False)
+    assert analyze(Half(), path).seizure_seconds == 4  # scores are 0.6
+    assert analyze(Half(), path, threshold=0.7).seizure_seconds == 0
+    assert all(e.seizure for e in Monitor(Half(), smoothing=1).feed(np.zeros(178 * 2)))
+    assert not any(e.seizure for e in Monitor(Half(), smoothing=1, threshold=0.7).feed(np.zeros(178 * 2)))
+
+
+def test_cli_predict_threshold_and_rate_note(capsys):
+    assert (
+        cli(["predict", "Input/Patient2.csv", "--model", "Classifier/gb.joblib", "--threshold", "0.01"]) == 0
+    )
+    assert (
+        cli(["predict", "Input/Patient1.csv", "--model", "Classifier/gb.joblib", "--sampling-rate", "256"])
+        == 0
+    )
+    assert "only applies to single-column" in capsys.readouterr().err

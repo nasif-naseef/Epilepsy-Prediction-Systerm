@@ -21,12 +21,13 @@ from matplotlib.figure import Figure
 from seizure import DISCLAIMER, MODELS, analyze, format_clock, plot_recording, train
 from seizure.data import PROJECT_ROOT
 from seizure.leds import Leds
-from seizure.predict import DEFAULT_SMOOTHING
+from seizure.predict import DEFAULT_SMOOTHING, DEFAULT_THRESHOLD
 from seizure.training import MODEL_DIR, load_model_info, model_path
 
 EXAMPLE = PROJECT_ROOT / "Input" / "Continuous_example.csv"
 DEFAULT_MODEL = "gb"
 SMOOTHING_CHOICES = ("1", "3", "5", "7", "9")
+THRESHOLD_CHOICES = tuple(f"{t / 100:.2f}" for t in range(10, 95, 5))
 SIDEBAR_TEXT_WIDTH = 280
 
 C = {
@@ -69,6 +70,7 @@ class App:
         self._menu()
         self._layout()
         self._bind_keys()
+        root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(50, self._poll)
         self.select_model(DEFAULT_MODEL)
 
@@ -156,7 +158,7 @@ class App:
         file.add_command(label="Export results (CSV)…", accelerator="Ctrl+E", command=self.export_csv)
         file.add_command(label="Save chart (PNG)…", accelerator="Ctrl+S", command=self.save_chart)
         file.add_separator()
-        file.add_command(label="Quit", accelerator="Ctrl+Q", command=self.root.destroy)
+        file.add_command(label="Quit", accelerator="Ctrl+Q", command=self.close)
         bar.add_cascade(label="File", menu=file)
         help_menu = tk.Menu(bar, tearoff=False)
         help_menu.add_command(label="Reading the results", command=self.show_help)
@@ -169,7 +171,7 @@ class App:
             "<Control-o>": self.open_recording,
             "<Control-e>": self.export_csv,
             "<Control-s>": self.save_chart,
-            "<Control-q>": self.root.destroy,
+            "<Control-q>": self.close,
             "<F5>": self.reanalyze,
         }
         for key, action in keys.items():
@@ -276,10 +278,15 @@ class App:
         smoothing = ttk.Spinbox(grid, values=SMOOTHING_CHOICES, textvariable=self.smoothing, width=8)
         smoothing.configure(state="readonly", wrap=False, command=self._settings_changed)
         smoothing.grid(row=1, column=1, sticky="e", pady=2)
+        ttk.Label(grid, text="Alert threshold", style="Card.TLabel").grid(row=2, column=0, sticky="w")
+        self.threshold = tk.StringVar(value=f"{DEFAULT_THRESHOLD:.2f}")
+        threshold = ttk.Spinbox(grid, values=THRESHOLD_CHOICES, textvariable=self.threshold, width=8)
+        threshold.configure(state="readonly", wrap=False, command=self._settings_changed)
+        threshold.grid(row=2, column=1, sticky="e", pady=2)
         self._muted(
             card,
-            "Used for single-column recordings. Smoothing hides one-second blips by majority "
-            "vote; 1 turns it off.",
+            "Rate and smoothing apply to single-column recordings; smoothing hides one-second "
+            "blips (1 = off). A lower threshold catches more seizures but raises more false alarms.",
         ).pack(anchor="w", pady=(8, 0))
 
     def _empty_state(self):
@@ -516,12 +523,13 @@ class App:
             return
         model, path, model_name = self.model, self.recording, self.model_name
         smoothing = int(self.smoothing.get())
+        threshold = float(self.threshold.get())
         self._set_status(f"Analysing {name}…")
 
         def work():
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                return analyze(model, path, rate, smoothing)
+                return analyze(model, path, rate, smoothing, threshold)
 
         def done(analysis):
             if path == self.recording and model is self.model:  # else superseded
@@ -581,7 +589,9 @@ class App:
         if a.episodes:
             note = "Click one to zoom."
         else:
-            note = f"None: no {unit} scored above 0.5" + (" after smoothing." if a.continuous else ".")
+            note = f"None: no {unit} scored above {a.threshold:.2f}" + (
+                " after smoothing." if a.continuous else "."
+            )
         self.table_note.config(text=note)
 
         plot_recording(a.segments, a.results, a.scores, fig=self.figure)
@@ -642,8 +652,9 @@ class App:
             "Reading the results",
             "Each second of EEG gets a seizure score from 0 to 1: the model's probability, or, for "
             "majority-vote models, the share of member models voting 'seizure'. Seconds scoring "
-            "above 0.5 count as seizure-like; with smoothing, the majority of neighbouring seconds "
-            "decides.\n\n"
+            "above the alert threshold (default 0.5) count as seizure-like; with smoothing, the "
+            "majority of neighbouring seconds decides. Lowering the threshold catches more "
+            "seizures but raises more false alarms.\n\n"
             "Shaded areas on the chart and the episode list show those seconds. Use the chart "
             "toolbar to zoom and pan, or select an episode to jump to it.\n\n"
             "Model scores on the left were measured on recordings the model never saw in "
@@ -659,6 +670,11 @@ class App:
         )
 
     # -------------------------------------------------------------- plumbing
+
+    def close(self):
+        """Switch the LEDs off, release the GPIO pins and close the window."""
+        self.leds.close()
+        self.root.destroy()
 
     def _set_status(self, text):
         self.status.config(text=text)
@@ -696,7 +712,11 @@ class App:
             if not self.jobs:
                 self.root.config(cursor="")
             callback, value = payload
-            callback(value)
+            try:
+                callback(value)
+            except Exception as exc:  # keep polling whatever a callback does
+                self._set_status("Something went wrong")
+                messagebox.showerror("Unexpected error", f"{type(exc).__name__}: {exc}")
         self.root.after(50, self._poll)
 
 

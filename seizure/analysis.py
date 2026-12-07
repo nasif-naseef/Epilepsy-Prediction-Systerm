@@ -6,7 +6,14 @@ from pathlib import Path
 import pandas as pd
 
 from .features import SAMPLING_RATE
-from .predict import DEFAULT_SMOOTHING, load_patient_csv, predict, seizure_intervals, seizure_scores
+from .predict import (
+    DEFAULT_SMOOTHING,
+    DEFAULT_THRESHOLD,
+    decide,
+    load_patient_csv,
+    seizure_intervals,
+    seizure_scores,
+)
 
 
 @dataclass
@@ -29,6 +36,7 @@ class Analysis:
     scores: list  # raw 0-1 seizure score per second
     sampling_rate: float
     smoothing: int
+    threshold: float = DEFAULT_THRESHOLD
     episodes: list = field(default_factory=list)
 
     @property
@@ -60,7 +68,9 @@ class Analysis:
         )
 
 
-def analyze(model, path, sampling_rate=SAMPLING_RATE, smoothing=DEFAULT_SMOOTHING):
+def analyze(
+    model, path, sampling_rate=SAMPLING_RATE, smoothing=DEFAULT_SMOOTHING, threshold=DEFAULT_THRESHOLD
+):
     """Load ``path``, classify every second and group seizure seconds into episodes.
 
     ``sampling_rate`` applies to single-column signals only; files of
@@ -69,9 +79,9 @@ def analyze(model, path, sampling_rate=SAMPLING_RATE, smoothing=DEFAULT_SMOOTHIN
     if pd.read_csv(path, nrows=1).shape[1] != 1:
         sampling_rate = SAMPLING_RATE
     segments = load_patient_csv(path, sampling_rate)
-    results = predict(model, segments, smoothing)
     scores = seizure_scores(model, segments)
+    results = decide(scores, segments, smoothing, threshold)
     episodes = [
         Episode(a, b, max(scores[a:b]), sum(scores[a:b]) / (b - a)) for a, b in seizure_intervals(results)
     ]
-    return Analysis(str(Path(path)), segments, results, scores, sampling_rate, smoothing, episodes)
+    return Analysis(str(Path(path)), segments, results, scores, sampling_rate, smoothing, threshold, episodes)

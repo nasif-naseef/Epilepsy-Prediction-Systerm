@@ -8,7 +8,9 @@ Writes charts and a Markdown summary to a folder:
 * ``importance.png``  which features matter, by permutation importance
 * ``robustness.png``  how scores change when the EEG is rescaled or noisy,
                       a rough stand-in for other recording equipment
-* ``report.md``       the numbers behind the charts
+* ``report.md``       the numbers behind the charts, including seizure-level
+                      results (seizures caught, false alarms per hour) and
+                      how they change with the alert threshold
 """
 
 from datetime import datetime, timezone
@@ -27,6 +29,7 @@ from sklearn.metrics import (
 )
 
 from .data import DEFAULT_DATASET, load_dataset, recording_folds, train_test_split_by_recording
+from .events import event_metrics, segment_numbers, stream_order
 from .features import EEGFeatures
 from .models import MODELS, RANDOM_STATE
 from .predict import seizure_scores
@@ -34,6 +37,63 @@ from .training import _fit_spec, evaluate, score_predictions
 
 AMPLITUDE_SCALES = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0]
 NOISE_LEVELS = [0.0, 0.25, 0.5, 1.0, 2.0]  # noise sd as a multiple of typical non-seizure sd
+THRESHOLDS = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+
+
+def _event_row(metrics):
+    delay = metrics["median_delay_s"]
+    return f"{metrics['detected']:.1%} | {metrics['false_alarms_per_hour']:.1f} | " + (
+        "–" if np.isnan(delay) else f"{delay:g} s"
+    )
+
+
+def seizure_level_lines(results, y, order, focus, smoothing=3):
+    """Markdown for the seizure-level section, from out-of-fold scores."""
+    y_stream = np.asarray(y)[order]
+    lines = [
+        "## Seizure-level results",
+        "",
+        "Held-out recordings joined in random order into one stream "
+        f"({len(order) / 3600:.1f} hours), threshold 0.5, {smoothing}-second smoothing. "
+        "*Offline* uses a centred window, as for recorded files; *live* uses the last "
+        f"{smoothing} seconds only, as the monitor must. A false alarm is a detected episode "
+        "with no seizure second in it. The joins between 23-second recordings are artificial, "
+        "so compare models and settings with these numbers rather than reading them as "
+        "clinical performance. Seizure recordings here are seizure from their first second, "
+        "so the delay only shows how quickly each detector reacts after an abrupt onset.",
+        "",
+        "| Model | Seizures caught | False alarms / hour | Median delay | "
+        "Live: caught | Live: false alarms / hour | Live: delay |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for m, r in results.items():
+        s = r["scores"][order]
+        offline = event_metrics(y_stream, s, 0.5, smoothing)
+        live = event_metrics(y_stream, s, 0.5, smoothing, causal=True)
+        lines.append(f"| {MODELS[m].label} | {_event_row(offline)} | {_event_row(live)} |")
+
+    if focus in results:
+        s = results[focus]["scores"][order]
+        lines += [
+            "",
+            f"### Alert threshold ({MODELS[focus].label})",
+            "",
+            "Lower thresholds catch more seizure seconds and raise more false alarms. "
+            "Set it with `--threshold` (CLI, monitor) or *Alert threshold* in the app.",
+            "",
+            "| Threshold | Sensitivity | Specificity | Seizures caught | False alarms / hour | "
+            "Median delay | Live: false alarms / hour |",
+            "|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for t in THRESHOLDS:
+            per_second = score_predictions(y, (results[focus]["scores"] > t).astype(int))
+            offline = event_metrics(y_stream, s, t, smoothing)
+            live = event_metrics(y_stream, s, t, smoothing, causal=True)
+            lines.append(
+                f"| {t:.1f} | {per_second['sensitivity']:.1%} | {per_second['specificity']:.1%} | "
+                f"{_event_row(offline)} | {live['false_alarms_per_hour']:.1f} |"
+            )
+    return lines + [""]
 
 
 def out_of_fold(model_ids, X, y, groups, n_splits=5, log=print):
@@ -166,6 +226,7 @@ def build_report(out_dir, model_ids=None, focus="gb", dataset=DEFAULT_DATASET, n
     results = out_of_fold(model_ids, X, y, groups, n_splits, log)
     plot_curves(results, y).savefig(out / "curves.png")
     plot_confusion(results, y).savefig(out / "confusion.png")
+    order = stream_order(groups, segment_numbers(dataset))
 
     log(f"Feature importance and robustness for {focus}")
     X_train, X_test, y_train, y_test = train_test_split_by_recording(X, y, groups)
@@ -199,6 +260,7 @@ def build_report(out_dir, model_ids=None, focus="gb", dataset=DEFAULT_DATASET, n
         "",
         "![Confusion matrices](confusion.png)",
         "",
+        *seizure_level_lines(results, y, order, focus),
         f"## Feature importance ({MODELS[focus].label})",
         "",
         "Drop in held-out F1 when one feature is shuffled. Correlated features share "

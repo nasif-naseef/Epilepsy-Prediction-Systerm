@@ -210,3 +210,35 @@ def test_help_and_about(app):
     app.show_help()
     app.show_about()
     assert [title for _, title, _ in app.shown] == ["Reading the results", "About"]
+
+
+def test_failing_callback_does_not_stop_later_results(app):
+    def boom(_):
+        raise RuntimeError("callback bug")
+
+    app._background(lambda: 1, boom, "x")
+    wait(app)
+    assert errors(app)[-1] == "Unexpected error"
+    app.open_example()  # results must still arrive afterwards
+    wait(app)
+    assert app.view.winfo_ismapped()
+
+
+def test_close_releases_leds(monkeypatch):
+    closed = []
+    root = tk.Tk()
+    application = main.App(root)
+    wait(application)
+    monkeypatch.setattr(application.leds, "close", lambda: closed.append(True))
+    application.close()
+    assert closed == [True]
+
+
+def test_threshold_setting_reanalyses(app):
+    app.open_example()
+    wait(app)
+    assert app.analysis.threshold == 0.5
+    app.threshold.set("0.90")
+    app._settings_changed()
+    wait(app)
+    assert app.analysis.threshold == 0.9
