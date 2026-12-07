@@ -29,9 +29,16 @@ def app(monkeypatch):
 
     for kind in ("showinfo", "showwarning", "showerror"):
         monkeypatch.setattr(main.messagebox, kind, record(kind))
+
+    def ask(title, message, **_):
+        shown.append(("askyesno", title, message))
+        return application.answer
+
+    monkeypatch.setattr(main.messagebox, "askyesno", ask)
     root = tk.Tk()
     application = main.App(root)
     application.shown = shown
+    application.answer = True
     wait(application)
     yield application
     root.destroy()
@@ -196,6 +203,28 @@ def test_errors_are_reported(app, monkeypatch, tmp_path):
     app.load_model_file()
     wait(app)
     assert errors(app)[-1] == "Could not load model"
+
+
+def test_outside_model_files_need_confirmation(app, monkeypatch, tmp_path):
+    outside = tmp_path / "downloaded.joblib"
+    outside.write_bytes(model_path("rf").read_bytes())
+    choose(monkeypatch, outside)
+    app.answer = False
+    app.load_model_file()
+    wait(app)
+    assert [t for k, t, _ in app.shown if k == "askyesno"] == ["Load model file?"]
+    assert app.model_id == "gb" and "File: downloaded.joblib" not in app.model_box.cget("values")
+
+    app.answer = True
+    app.load_model_file()
+    wait(app)
+    assert app.model_choice.get() == "File: downloaded.joblib"
+
+    app.shown.clear()
+    choose(monkeypatch, model_path("ada"))  # the program's own models load without asking
+    app.load_model_file()
+    wait(app)
+    assert not app.shown and app.model_choice.get() == "File: ada.joblib"
 
 
 def test_cancelled_dialogs_change_nothing(app, monkeypatch):

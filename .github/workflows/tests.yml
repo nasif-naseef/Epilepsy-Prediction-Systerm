@@ -28,3 +28,19 @@ jobs:
       - run: pip install -e ".[test]"
       # The virtual display lets the GUI tests run too.
       - run: xvfb-run -a python -m pytest -q
+
+  pytest-other-os:
+    # The GUI tests need a display; they run on Linux above.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[test]"
+      - run: python -m pytest -q --ignore=tests/test_gui.py

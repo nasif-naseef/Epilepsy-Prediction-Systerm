@@ -53,7 +53,15 @@ def make_bagging():
 
 def make_random_forest():
     return with_features(
-        RandomForestClassifier(n_estimators=300, max_features="sqrt", n_jobs=-1, random_state=RANDOM_STATE)
+        # 150 trees with leaves of at least 20 samples score as well in
+        # cross-validation as 300 unrestricted trees, at a quarter of the size.
+        RandomForestClassifier(
+            n_estimators=150,
+            min_samples_leaf=20,
+            max_features="sqrt",
+            n_jobs=-1,
+            random_state=RANDOM_STATE,
+        )
     )
 
 

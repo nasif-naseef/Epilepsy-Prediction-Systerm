@@ -15,7 +15,7 @@ on a Raspberry Pi.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[test]"        # or: pip install -r requirements.txt
+pip install -e ".[test]"        # dependencies are listed in pyproject.toml
 # The GUI also needs Tk: e.g. `sudo apt install python3-tk` on Debian/Raspberry Pi OS
 ```
 
@@ -118,8 +118,8 @@ Scores come from 5-fold cross-validation by recording
 | id | Model | Accuracy | Sensitivity | Specificity | F1 |
 |----|-------|---------:|------------:|------------:|---:|
 | `gb` | Gradient Boosting | 98.4% ± 0.6 | 96.3% ± 3.0 | 98.9% ± 0.7 | 95.9% ± 1.4 |
-| `rf` | Random Forest (300 trees) | 98.2% ± 0.6 | 95.0% ± 2.9 | 99.0% ± 0.5 | 95.5% ± 1.6 |
-| `ensemble` | Majority vote of `ada`, `bag`, `rf` | 98.1% ± 0.4 | 96.5% ± 2.9 | 98.5% ± 0.5 | 95.4% ± 1.0 |
+| `rf` | Random Forest (150 trees) | 98.3% ± 0.5 | 96.9% ± 3.2 | 98.6% ± 0.8 | 95.7% ± 1.2 |
+| `ensemble` | Majority vote of `ada`, `bag`, `rf` | 98.1% ± 0.4 | 97.1% ± 3.0 | 98.4% ± 0.8 | 95.4% ± 1.0 |
 | `mv` | Majority vote of SVM, logistic regression, decision tree | 98.1% ± 0.6 | 95.5% ± 2.6 | 98.8% ± 0.6 | 95.3% ± 1.5 |
 | `bag` | Bagging of RBF-SVMs | 98.1% ± 0.5 | 96.5% ± 2.7 | 98.5% ± 0.5 | 95.2% ± 1.3 |
 | `ada` | AdaBoost on decision stumps | 96.8% ± 0.3 | 96.8% ± 3.1 | 96.8% ± 0.9 | 92.4% ± 0.5 |
@@ -204,7 +204,7 @@ xvfb-run -a python -m pytest  # include the GUI tests on a headless machine
 ruff check . && ruff format --check .
 ```
 
-GitHub Actions runs lint and the full test suite, GUI included, on every push.
+GitHub Actions runs lint and the full test suite, GUI included, on Linux, and the non-GUI tests on Windows and macOS, on every push. The saved models need scikit-learn 1.9 (pinned in `pyproject.toml`); with another version, retrain them with `python -m seizure train <id>`.
 
 ```
 main.py            Tkinter GUI

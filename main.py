@@ -438,6 +438,16 @@ class App:
         )
         if not path:
             return
+        if Path(MODEL_DIR).resolve() not in Path(path).resolve().parents and not messagebox.askyesno(
+            "Load model file?",
+            f"{Path(path).name} is not one of this program's models.\n\n"
+            "Loading a model file runs code stored in it, so a file from an unknown "
+            "source could harm this computer. Only load model files you trained or trust.\n\n"
+            "Load it anyway?",
+            icon="warning",
+            default="no",
+        ):
+            return
         label = f"File: {Path(path).name}"
         self.custom_models[label] = path
         self.model_box.config(values=list(self.model_labels) + list(self.custom_models))

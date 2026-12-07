@@ -4,10 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seizure"
-version = "0.5.0"
+version = "0.6.0"
 description = "Seizure detection from single-channel EEG segments (research prototype)"
 readme = "README.md"
 requires-python = ">=3.10"
+# The saved models in Classifier/ were trained with scikit-learn 1.9; other
+# versions may fail to load them (retrain with `python -m seizure train <id>`).
 dependencies = [
     "scikit-learn>=1.9,<1.10",
     "imbalanced-learn>=0.14",
