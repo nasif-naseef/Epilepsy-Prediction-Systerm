@@ -1,11 +1,11 @@
 # Evaluation report
 
-Generated 2026-12-07 08:23 UTC from `Epileptic Seizure Recognition.csv` (11500 segments, 500 recordings, 2300 seizure segments).
+Generated 2026-12-07 08:37 UTC from `Epileptic Seizure Recognition.csv` (11500 segments, 500 recordings, 2300 seizure segments).
 Scores are out-of-fold over 5 stratified folds by recording, one second per segment, no smoothing.
 
 | Model | ROC AUC | Avg. precision | Accuracy | Sensitivity | Specificity | F1 |
 |---|---:|---:|---:|---:|---:|---:|
-| Random Forest | 0.998 | 0.992 | 98.2% | 95.0% | 99.0% | 95.5% |
+| Random Forest | 0.998 | 0.992 | 98.3% | 96.9% | 98.6% | 95.7% |
 | Majority Voting [SVM, LR, DT] | 0.986 | 0.957 | 98.1% | 95.5% | 98.8% | 95.3% |
 | Bagging (SVM) | 0.993 | 0.972 | 98.1% | 96.5% | 98.5% | 95.2% |
 | AdaBoost | 0.995 | 0.984 | 96.8% | 96.8% | 96.8% | 92.4% |
@@ -21,7 +21,7 @@ Held-out recordings joined in random order into one stream (3.2 hours), threshol
 
 | Model | Seizures caught | False alarms / hour | Median delay | Live: caught | Live: false alarms / hour | Live: delay |
 |---|---:|---:|---:|---:|---:|---:|
-| Random Forest | 98.8% | 9.4 | 0 s | 98.8% | 9.4 | 1 s |
+| Random Forest | 100.0% | 11.0 | 0 s | 100.0% | 11.0 | 1 s |
 | Majority Voting [SVM, LR, DT] | 100.0% | 11.0 | 0 s | 100.0% | 11.0 | 1 s |
 | Bagging (SVM) | 100.0% | 11.0 | 0 s | 100.0% | 11.0 | 1 s |
 | AdaBoost | 100.0% | 15.3 | 0 s | 100.0% | 15.3 | 1 s |
