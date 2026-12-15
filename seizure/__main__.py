@@ -67,23 +67,28 @@ def main(argv=None):
     )
     p_pred.add_argument("--channel", help="EDF channel to analyse, by name or number (default: the first)")
     p_pred.add_argument("--summary", metavar="CSV", help="write one row per file to this CSV")
-    p_pred.add_argument("--model", default="rf", help="model id or path to a .joblib file")
+    p_pred.add_argument(
+        "--model",
+        default="rf",
+        help="model id (rf, gb, ..., or scalp for multichannel scalp EEG in EDF) or a .joblib file",
+    )
     p_pred.add_argument(
         "--sampling-rate", type=float, default=178, help="Hz, for single-column CSV signals (default 178)"
     )
     p_pred.add_argument(
         "--smoothing",
         type=int,
-        default=DEFAULT_SMOOTHING,
+        default=None,
         metavar="SECONDS",
-        help="majority window for single-column signals, odd; 1 = off (default 3)",
+        help="majority window for continuous recordings, odd; 1 = off "
+        "(default 3, or the model's own: 9 for scalp)",
     )
     p_pred.add_argument(
         "--threshold",
         type=float,
-        default=DEFAULT_THRESHOLD,
-        help="seizure score above which a second counts as seizure (default 0.5; lower catches "
-        "more seizures but raises more false alarms)",
+        default=None,
+        help="seizure score above which a second counts as seizure (default 0.5, 0.7 for scalp; "
+        "lower catches more seizures but raises more false alarms)",
     )
     p_pred.add_argument("--all", action="store_true", help="list every segment, not only seizure intervals")
     p_pred.add_argument("--plot", metavar="PNG", help="save a chart of the recording")
@@ -114,6 +119,12 @@ def main(argv=None):
     p_mon.add_argument("--verbose", action="store_true", help="print every second, not only changes")
     p_mon.add_argument("--leds", action="store_true", help="drive Raspberry Pi status LEDs")
 
+    p_scalp = sub.add_parser("scalp", help="CHB-MIT scalp EEG: download, evaluate, train the scalp model")
+    p_scalp.add_argument("action", choices=["download", "evaluate", "train"])
+    p_scalp.add_argument("--data", default=None, help="CHB-MIT folder (default: Dataset/chbmit)")
+    p_scalp.add_argument("--cases", nargs="+", help="download only these cases, e.g. chb01 chb02")
+    p_scalp.add_argument("--out", default="reports/scalp.md", help="evaluation report (evaluate)")
+
     args = parser.parse_args(argv)
 
     if args.command == "train":
@@ -130,10 +141,21 @@ def main(argv=None):
         build_report(args.out, args.models, args.focus, args.dataset)
         return 0
 
+    if args.command == "scalp":
+        return _scalp(args)
+
     model = _load(args.model)
     if model is None:
         return 1
+    if args.smoothing is None:
+        args.smoothing = getattr(model, "smoothing", DEFAULT_SMOOTHING)
+    if args.threshold is None:
+        args.threshold = getattr(model, "threshold", DEFAULT_THRESHOLD)
     if args.command == "monitor":
+        if getattr(model, "multichannel", False):
+            print("The scalp model needs whole multichannel recordings; use predict with an EDF file.",
+                  file=sys.stderr)  # fmt: skip
+            return 1
         return _monitor(model, args)
 
     if args.plot and len(args.files) > 1:
@@ -181,7 +203,9 @@ def _predict_one(model, path, args):
     except (OSError, ValueError) as exc:
         print(f"Cannot analyse {path}: {exc}", file=sys.stderr)
         return None, str(exc)
-    if a.channel is not None:
+    if a.channels_used:
+        print(f"{a.channels_used} channels combined; chart shows {a.channel} at {a.sampling_rate:g} Hz")
+    elif a.channel is not None:
         print(f"Channel {a.channel} at {a.sampling_rate:g} Hz")
         if args.sampling_rate != 178:
             print("Note: EDF files state their own sampling rate; --sampling-rate is ignored.",
@@ -210,12 +234,32 @@ def _predict_one(model, path, args):
 
 
 def _load(model):
-    path = model_path(model) if model in MODELS else model
+    path = model_path(model) if model in MODELS or model == "scalp" else model
     try:
         return load_model(path)[1]
     except FileNotFoundError:
-        print(f"No trained model at {path}. Train it first: python -m seizure train {model}", file=sys.stderr)
+        how = "scalp train" if model == "scalp" else f"train {model}"
+        print(f"No trained model at {path}. Train it first: python -m seizure {how}", file=sys.stderr)
         return None
+
+
+def _scalp(args):
+    from . import scalp
+
+    root = args.data or scalp.DEFAULT_ROOT
+    try:
+        if args.action == "download":
+            scalp.download(root, args.cases)
+            scalp.build_cache(root)
+        elif args.action == "evaluate":
+            baseline = _load("gb")
+            scalp.evaluate_report(root, args.out, baseline=baseline)
+        else:
+            scalp.train_detector(root, exclude=scalp.EXAMPLE_PATIENTS)
+    except (OSError, ValueError) as exc:
+        print(f"Scalp {args.action} failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _monitor(model, args):

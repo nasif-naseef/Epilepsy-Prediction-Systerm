@@ -184,6 +184,8 @@ def seizure_scores(model, segments):
     The model's probability where it has one; for majority-vote models, the
     share of member models voting "seizure".
     """
+    if getattr(model, "multichannel", False):
+        raise ValueError(f"{model.label} scores whole multichannel EDF recordings; use analyze()")
     if hasattr(model, "predict_proba"):
         return model.predict_proba(segments)[:, 1].tolist()
     if hasattr(model, "vote_share"):

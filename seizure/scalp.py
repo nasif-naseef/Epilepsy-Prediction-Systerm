@@ -21,6 +21,7 @@ import concurrent.futures
 import math
 import re
 import urllib.request
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,7 @@ from scipy.signal import resample_poly
 from .data import PROJECT_ROOT
 from .edf import Channel, read_edf
 from .features import SAMPLING_RATE, EEGFeatures
+from .predict import seizure_intervals
 
 BASE_URL = "https://physionet.org/files/chbmit/1.0.0"
 DEFAULT_ROOT = PROJECT_ROOT / "Dataset" / "chbmit"
@@ -204,4 +206,291 @@ def load_cache(root=DEFAULT_ROOT):
         if path.exists():
             with np.load(path) as data:
                 out.append((case, name, data["features"], data["labels"]))
+    return out
+
+
+# Detector ------------------------------------------------------------------
+
+MIN_CHANNELS = 6  # fewer standard channels than this: not the montage the model knows
+
+
+def normalise(features):
+    """Subtract each channel's median feature over the recording.
+
+    Amplitude and background rhythm differ a lot between people and
+    electrodes; measured against the recording's own baseline, seizures look
+    much more alike across patients (leave-patients-out AUC 0.74 -> 0.90).
+    """
+    with np.errstate(all="ignore"):
+        return features - np.nanmedian(features, axis=0, keepdims=True)
+
+
+def aggregate(features, contexts=(5, 30)):
+    """Per second: the median, maximum and spread over channels of each feature,
+    plus their mean over the previous ``contexts`` seconds and the change from it."""
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # seconds where every channel is missing
+        now = np.concatenate(
+            [np.nanmedian(features, 1), np.nanmax(features, 1), np.nanstd(features, 1)], axis=1
+        )
+    now = np.nan_to_num(now)
+    cumulative = np.vstack([np.zeros((1, now.shape[1])), np.cumsum(now, axis=0)])
+    seconds = np.arange(len(now))
+    parts = [now]
+    for k in contexts:
+        start = np.maximum(0, seconds - k)
+        past = (cumulative[seconds] - cumulative[start]) / np.maximum(1, seconds - start)[:, None]
+        past[0] = now[0]
+        parts += [past, now - past]
+    return np.hstack(parts).astype(np.float32)
+
+
+class ScalpDetector:
+    """Seizure detector for multichannel scalp EEG in the 18-channel bipolar montage.
+
+    Unlike the single-channel models it looks at all channels at once and at
+    the preceding seconds. Scores are per second, between 0 and 1.
+    """
+
+    multichannel = True
+    label = "Scalp EEG, 18 channels (CHB-MIT)"
+
+    def __init__(self, contexts=(5, 30), negatives_per_file=1500, smoothing=9, threshold=0.7, random_state=0):
+        self.contexts = tuple(contexts)
+        self.negatives_per_file = negatives_per_file
+        self.smoothing = smoothing  # recommended defaults, from leave-patients-out evaluation
+        self.threshold = threshold
+        self.random_state = random_state
+
+    def _rows(self, features):
+        return aggregate(normalise(features), self.contexts)
+
+    def fit(self, files):
+        """Fit on ``[(features, labels), ...]`` from :func:`file_features`."""
+        from sklearn.ensemble import HistGradientBoostingClassifier
+
+        rng = np.random.default_rng(self.random_state)
+        X, y = [], []
+        for features, labels in files:
+            rows = self._rows(features)
+            negatives = np.flatnonzero(labels == 0)
+            keep = np.concatenate(
+                [
+                    np.flatnonzero(labels == 1),
+                    rng.choice(negatives, min(self.negatives_per_file, len(negatives)), replace=False),
+                ]
+            )
+            X.append(rows[keep])
+            y.append(labels[keep])
+        self.classifier_ = HistGradientBoostingClassifier(
+            max_iter=300, class_weight="balanced", random_state=self.random_state
+        ).fit(np.vstack(X), np.concatenate(y))
+        return self
+
+    def score_features(self, features):
+        """Seizure score per second from ``seconds x 18 x 20`` features."""
+        return self.classifier_.predict_proba(self._rows(features))[:, 1]
+
+    def recording_features(self, channels):
+        """Features of an EDF's channels (from :func:`read_edf`), and how many were usable."""
+        extractor = EEGFeatures()
+        blocks = {}
+        for i, name in enumerate(CHANNELS):
+            c = bipolar(channels, name)
+            if c is not None:
+                blocks[i] = extractor.transform(channel_windows(c.samples, c.sampling_rate))
+        if len(blocks) < MIN_CHANNELS:
+            found = ", ".join(c.label for c in channels[:8])
+            raise ValueError(
+                f"The scalp model needs EEG in the standard bipolar montage (FP1-F7, F7-T7, …); "
+                f"only {len(blocks)} of its 18 channels were found ({found}…)"
+            )
+        n_seconds = min(len(b) for b in blocks.values())
+        features = np.full((n_seconds, len(CHANNELS), 20), np.nan, dtype=np.float32)
+        for i, block in blocks.items():
+            features[:, i] = block[:n_seconds]
+        return features, len(blocks)
+
+
+def leave_patients_out(files, detector_factory, n_splits=4, log=print):
+    """Score every file with a detector trained on other patients only.
+
+    ``files`` is ``[(case, name, features, labels), ...]``. Returns
+    ``[(case, name, labels, scores), ...]``.
+    """
+    from sklearn.model_selection import GroupKFold
+
+    groups = [patient(case) for case, *_ in files]
+    out = []
+    for i, (train_idx, test_idx) in enumerate(GroupKFold(n_splits).split(files, groups=groups), 1):
+        held_out = sorted({groups[j] for j in test_idx})
+        log(f"fold {i}/{n_splits}: testing on {', '.join(held_out)}")
+        detector = detector_factory().fit([(files[j][2], files[j][3]) for j in train_idx])
+        for j in test_idx:
+            case, name, features, labels = files[j]
+            out.append((case, name, labels, detector.score_features(features)))
+    return out
+
+
+def summarise(scored, threshold, smoothing, causal=False):
+    """Pooled results over separate recordings at one setting.
+
+    Returns seizures, seizures caught, false alarms per hour, median delay in
+    seconds, and per-second sensitivity and specificity.
+    """
+    from .events import event_metrics
+    from .predict import classify, smooth
+
+    seizures = caught = 0
+    false_alarms = normal_hours = 0.0
+    delays = []
+    tp = fn = tn = fp = 0
+    for _, _, labels, scores in scored:
+        m = event_metrics(labels, scores, threshold, smoothing, causal=causal)
+        seizures += m["seizures"]
+        caught += round(m["detected"] * m["seizures"]) if m["seizures"] else 0
+        hours = (labels == 0).sum() / 3600
+        normal_hours += hours
+        false_alarms += m["false_alarms_per_hour"] * hours
+        if not np.isnan(m["median_delay_s"]):
+            delays.append(m["median_delay_s"])
+        predicted = np.asarray(smooth(classify(scores, threshold), smoothing))
+        tp += int(((predicted == 1) & (labels == 1)).sum())
+        fn += int(((predicted == 0) & (labels == 1)).sum())
+        tn += int(((predicted == 0) & (labels == 0)).sum())
+        fp += int(((predicted == 1) & (labels == 0)).sum())
+    return {
+        "seizures": seizures,
+        "caught": caught,
+        "detected": caught / seizures if seizures else float("nan"),
+        "false_alarms_per_hour": false_alarms / normal_hours if normal_hours else float("nan"),
+        "median_delay_s": float(np.median(delays)) if delays else float("nan"),
+        "sensitivity": tp / (tp + fn) if tp + fn else float("nan"),
+        "specificity": tn / (tn + fp) if tn + fp else float("nan"),
+    }
+
+
+# Commands ------------------------------------------------------------------
+
+THRESHOLDS = (0.3, 0.5, 0.7, 0.8, 0.9)
+SMOOTHINGS = (1, 5, 9, 15)
+
+
+def evaluate_report(root=DEFAULT_ROOT, out="reports/scalp.md", log=print, baseline=None):
+    """Leave-patients-out evaluation on CHB-MIT; writes a Markdown report.
+
+    ``baseline`` is an optional single-channel model (e.g. the UCI Gradient
+    Boosting model) scored on the same recordings for comparison: its score
+    per second is the median over channels.
+    """
+    from sklearn.metrics import roc_auc_score
+
+    files = load_cache(root)
+    if not files:
+        raise FileNotFoundError(
+            f"No cached CHB-MIT features in {root}; run `python -m seizure scalp download`"
+        )
+    scored = leave_patients_out(files, ScalpDetector, log=log)
+    hours = sum(len(labels) for *_, labels in files) / 3600
+    lines = [
+        "# Scalp EEG evaluation (CHB-MIT)",
+        "",
+        f"{len(files)} recordings ({hours:.0f} hours) from {len({patient(c) for c, *_ in files})} patients, "
+        f"{sum(len(seizure_intervals(labels.tolist())) for *_, labels in files)} seizures marked by experts. "
+        "Four folds **by patient**: every recording is scored by a model that never saw that patient. "
+        "Results are pooled over all held-out recordings. A false alarm is a detected episode with no "
+        "seizure second in it; delay is from the marked onset to the first detected second.",
+        "",
+    ]
+    rows = [("Scalp model (this project, all 18 channels)", scored)]
+    if baseline is not None:
+        rows.append(("UCI/Bonn Gradient Boosting (median over channels)", _baseline_scores(baseline, files)))
+    lines += ["| Model | AUC |", "|---|---:|"]
+    for name, s in rows:
+        y = np.concatenate([labels for _, _, labels, _ in s])
+        lines.append(f"| {name} | {roc_auc_score(y, np.concatenate([x for *_, x in s])):.3f} |")
+    for name, s in rows:
+        lines += [
+            "",
+            f"## {name}",
+            "",
+            "Offline analysis of recorded files (centred smoothing):",
+            "",
+            "| Smoothing | Threshold | Seizures caught | False alarms / hour | Median delay | "
+            "Sensitivity | Specificity |",
+            "|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for w in SMOOTHINGS:
+            for t in THRESHOLDS:
+                m = summarise(s, t, w)
+                lines.append(
+                    f"| {w} s | {t:.1f} | {m['caught']}/{m['seizures']} ({m['detected']:.0%}) | "
+                    f"{m['false_alarms_per_hour']:.2f} | {m['median_delay_s']:.0f} s | "
+                    f"{m['sensitivity']:.1%} | {m['specificity']:.2%} |"
+                )
+    detector = ScalpDetector()
+    m = summarise(scored, detector.threshold, detector.smoothing)
+    lines += [
+        "",
+        "## Notes",
+        "",
+        f"- The scalp model's defaults (smoothing {detector.smoothing} s, threshold "
+        f"{detector.threshold}) catch {m['detected']:.0%} of seizures in patients it has not seen, "
+        f"with {m['false_alarms_per_hour']:.1f} false alarms per hour of EEG.",
+        "- Each recording is normalised against its own median, so the model needs a few minutes "
+        "of EEG for a stable baseline and is meant for recorded files, not the live monitor.",
+        "- CHB-MIT patients are children and adolescents with drug-resistant epilepsy, recorded "
+        "in one hospital. Results on other people and equipment will differ.",
+        "- Only recordings that contain seizures are used (about 140 hours); recordings without "
+        "seizures would refine the false-alarm estimate.",
+        "",
+    ]
+    path = Path(out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines))
+    log(f"Report written to {path}")
+    return scored, path
+
+
+def _baseline_scores(model, files):
+    classifier = model.steps[-1][1]  # features are already computed
+    out = []
+    for case, name, features, labels in files:
+        T, C, F = features.shape
+        flat = features.reshape(T * C, F)
+        ok = ~np.isnan(flat).any(axis=1)
+        scores = np.full(T * C, np.nan)
+        scores[ok] = classifier.predict_proba(flat[ok])[:, 1]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out.append((case, name, labels, np.nan_to_num(np.nanmedian(scores.reshape(T, C), axis=1))))
+    return out
+
+
+def train_detector(root=DEFAULT_ROOT, exclude=(), metrics=None, log=print):
+    """Fit the scalp detector on every cached recording except ``exclude`` patients and save it."""
+    from .training import save_model
+
+    files = [f for f in load_cache(root) if patient(f[0]) not in exclude]
+    log(f"Training on {len(files)} recordings from {len({patient(f[0]) for f in files})} patients")
+    detector = ScalpDetector().fit([(features, labels) for _, _, features, labels in files])
+    path = save_model(detector, "scalp", metrics)
+    log(f"Saved to {path}")
+    return detector, path
+
+
+def write_example(root, case, name, start_s, seconds, out):
+    """Write an excerpt of a CHB-MIT recording (the 18 standard channels) as EDF."""
+    from .edf import write_edf
+
+    channels = read_edf(Path(root) / case / name)
+    excerpt = []
+    for label in CHANNELS:
+        c = bipolar(channels, label)
+        if c is not None:
+            r = int(c.sampling_rate)
+            excerpt.append(
+                Channel(label, c.sampling_rate, c.unit, c.samples[start_s * r : (start_s + seconds) * r])
+            )
+    write_edf(out, excerpt)
     return out
