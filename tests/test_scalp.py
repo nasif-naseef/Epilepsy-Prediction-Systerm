@@ -80,6 +80,11 @@ def test_bipolar_channels_derived_from_referential_montage():
     assert bipolar(channels[:3], "CZ-PZ") is None
 
 
+def fast_detector():
+    # Class weighting makes this scikit-learn's binning very slow on tiny data.
+    return ScalpDetector(negatives_per_file=100, max_iter=40, class_weight=None)
+
+
 @pytest.fixture(scope="module")
 def recordings(tmp_path_factory):
     folder = tmp_path_factory.mktemp("chb")
@@ -101,7 +106,10 @@ def test_file_features_shape(recordings):
 def test_detector_finds_seizure_in_held_out_patients(recordings):
     _, files = recordings
     scored = leave_patients_out(
-        files, lambda: ScalpDetector(negatives_per_file=100), n_splits=2, log=lambda _: None
+        files,
+        lambda: ScalpDetector(negatives_per_file=100, max_iter=40, class_weight=None),
+        n_splits=2,
+        log=lambda _: None,
     )
     assert len(scored) == 4
     m = summarise(scored, threshold=0.7, smoothing=9)
@@ -111,7 +119,9 @@ def test_detector_finds_seizure_in_held_out_patients(recordings):
 
 def test_analyze_edf_with_scalp_model(recordings, tmp_path):
     folder, files = recordings
-    detector = ScalpDetector(negatives_per_file=100).fit([(f, y) for _, _, f, y in files[1:]])
+    detector = ScalpDetector(negatives_per_file=100, max_iter=40, class_weight=None).fit(
+        [(f, y) for _, _, f, y in files[1:]]
+    )
     a = analyze(detector, folder / "rec0.edf", smoothing=9, threshold=0.7, channel="T7-P7")
     assert a.channels_used == 18 and a.channel == "T7-P7" and a.seconds == 240
     assert len(a.episodes) == 1 and abs(a.episodes[0].start - 100) <= 5
@@ -134,3 +144,19 @@ def test_read_written_recording(recordings):
     folder, _ = recordings
     channels = read_edf(folder / "rec0.edf")
     assert [c.label for c in channels] == CHANNELS
+
+
+def test_cli_scalp_model_on_example(capsys):
+    assert cli(["predict", "Input/Scalp_example.edf", "--model", "scalp"]) == 0
+    out = capsys.readouterr().out
+    assert "18 channels combined; chart shows FP1-F7 at 256 Hz" in out
+    # The marked seizure is at 2:30-4:00; the shipped model never saw this patient.
+    assert "seizure activity 2:" in out
+    assert cli(["monitor", "--model", "scalp", "--source", "Input/Continuous_example.csv"]) == 1
+    assert "multichannel" in capsys.readouterr().err
+
+
+def test_example_patient_left_out_of_training():
+    from seizure.scalp import EXAMPLE, EXAMPLE_PATIENTS
+
+    assert patient(EXAMPLE[0]) in EXAMPLE_PATIENTS

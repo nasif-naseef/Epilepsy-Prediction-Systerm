@@ -256,7 +256,18 @@ class ScalpDetector:
     multichannel = True
     label = "Scalp EEG, 18 channels (CHB-MIT)"
 
-    def __init__(self, contexts=(5,), negatives_per_file=1500, smoothing=9, threshold=0.7, random_state=0):
+    def __init__(
+        self,
+        contexts=(5,),
+        negatives_per_file=1500,
+        smoothing=9,
+        threshold=0.7,
+        max_iter=300,
+        class_weight="balanced",
+        random_state=0,
+    ):
+        self.max_iter = max_iter
+        self.class_weight = class_weight
         self.contexts = tuple(contexts)
         self.negatives_per_file = negatives_per_file
         self.smoothing = smoothing  # recommended defaults, from leave-patients-out evaluation
@@ -283,9 +294,10 @@ class ScalpDetector:
             )
             X.append(rows[keep])
             y.append(labels[keep])
-        self.classifier_ = HistGradientBoostingClassifier(
-            max_iter=300, class_weight="balanced", random_state=self.random_state
-        ).fit(np.vstack(X), np.concatenate(y))
+        classifier = HistGradientBoostingClassifier(
+            max_iter=self.max_iter, class_weight=self.class_weight, random_state=self.random_state
+        )
+        self.classifier_ = classifier.fit(np.vstack(X), np.concatenate(y))
         return self
 
     def score_features(self, features):

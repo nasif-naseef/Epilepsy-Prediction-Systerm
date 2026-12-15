@@ -29,6 +29,7 @@ from seizure.scalp import ScalpDetector
 from seizure.training import MODEL_DIR, load_model_info, model_path
 
 EXAMPLE = PROJECT_ROOT / "Input" / "Continuous_example.csv"
+SCALP_EXAMPLE = PROJECT_ROOT / "Input" / "Scalp_example.edf"
 DEFAULT_MODEL = "gb"
 SCALP_ID = "scalp"
 MODEL_IDS = [*MODELS, SCALP_ID]
@@ -591,8 +592,12 @@ class App:
             self._set_recording(path)
 
     def open_example(self):
-        self.sampling_rate.set("178")
-        self._set_recording(str(EXAMPLE))
+        """The example that suits the current model: multichannel EDF or a single-column CSV."""
+        if getattr(self.model, "multichannel", False) or self.model_id == SCALP_ID:
+            self._set_recording(str(SCALP_EXAMPLE))
+        else:
+            self.sampling_rate.set("178")
+            self._set_recording(str(EXAMPLE))
 
     def _set_recording(self, path):
         """Open ``path``; for EDF files, offer its channels and use its own sampling rate."""
