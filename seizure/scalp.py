@@ -432,6 +432,21 @@ def evaluate_report(root=DEFAULT_ROOT, out="reports/scalp.md", log=print, baseli
     m = summarise(scored, detector.threshold, detector.smoothing)
     lines += [
         "",
+        f"## Per patient (scalp model, smoothing {detector.smoothing} s, threshold {detector.threshold})",
+        "",
+        "| Patient | Recordings | Seizures caught | False alarms / hour | Median delay |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for pid in sorted({patient(c) for c, *_ in scored}):
+        mine = [s for s in scored if patient(s[0]) == pid]
+        r = summarise(mine, detector.threshold, detector.smoothing)
+        delay = "–" if np.isnan(r["median_delay_s"]) else f"{r['median_delay_s']:.0f} s"
+        lines.append(
+            f"| {pid} | {len(mine)} | {r['caught']}/{r['seizures']} | "
+            f"{r['false_alarms_per_hour']:.2f} | {delay} |"
+        )
+    lines += [
+        "",
         "## Notes",
         "",
         f"- The scalp model's defaults (smoothing {detector.smoothing} s, threshold "
