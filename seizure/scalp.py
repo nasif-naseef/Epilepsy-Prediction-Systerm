@@ -18,6 +18,7 @@ seizures (about 6 GB); ``python -m seizure scalp evaluate`` and
 """
 
 import concurrent.futures
+import json
 import math
 import re
 import urllib.request
@@ -225,7 +226,7 @@ def normalise(features):
         return features - np.nanmedian(features, axis=0, keepdims=True)
 
 
-def aggregate(features, contexts=(5, 30)):
+def aggregate(features, contexts=(5,)):
     """Per second: the median, maximum and spread over channels of each feature,
     plus their mean over the previous ``contexts`` seconds and the change from it."""
     with np.errstate(all="ignore"), warnings.catch_warnings():
@@ -255,7 +256,7 @@ class ScalpDetector:
     multichannel = True
     label = "Scalp EEG, 18 channels (CHB-MIT)"
 
-    def __init__(self, contexts=(5, 30), negatives_per_file=1500, smoothing=9, threshold=0.7, random_state=0):
+    def __init__(self, contexts=(5,), negatives_per_file=1500, smoothing=9, threshold=0.7, random_state=0):
         self.contexts = tuple(contexts)
         self.negatives_per_file = negatives_per_file
         self.smoothing = smoothing  # recommended defaults, from leave-patients-out evaluation
@@ -463,6 +464,8 @@ def evaluate_report(root=DEFAULT_ROOT, out="reports/scalp.md", log=print, baseli
     path = Path(out)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines))
+    # The summary at the default settings is saved with the trained model.
+    path.with_suffix(".json").write_text(json.dumps(m, indent=2))
     log(f"Report written to {path}")
     return scored, path
 
@@ -482,9 +485,20 @@ def _baseline_scores(model, files):
     return out
 
 
-def train_detector(root=DEFAULT_ROOT, exclude=(), metrics=None, log=print):
-    """Fit the scalp detector on every cached recording except ``exclude`` patients and save it."""
+# Patients left out of the shipped model: Input/Scalp_example.edf comes from them.
+EXAMPLE_PATIENTS = ("chb10",)
+EXAMPLE = ("chb10", "chb10_38.edf")
+
+
+def train_detector(root=DEFAULT_ROOT, exclude=(), metrics=None, log=print, report="reports/scalp.json"):
+    """Fit the scalp detector on every cached recording except ``exclude`` patients and save it.
+
+    ``metrics`` default to the patient-held-out results saved by :func:`evaluate_report`.
+    """
     from .training import save_model
+
+    if metrics is None and Path(report).exists():
+        metrics = json.loads(Path(report).read_text())
 
     files = [f for f in load_cache(root) if patient(f[0]) not in exclude]
     log(f"Training on {len(files)} recordings from {len({patient(f[0]) for f in files})} patients")

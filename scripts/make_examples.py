@@ -16,6 +16,7 @@ from scipy.signal import resample_poly
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from seizure import scalp  # noqa: E402
 from seizure.data import (  # noqa: E402
     DEFAULT_DATASET,
     FEATURE_COLUMNS,
@@ -65,6 +66,15 @@ def main():
     resampled = resample_poly(signal.astype(float), 256, 178)
     write_edf(INPUT / "Continuous_example.edf", [Channel("EEG", 256, "uV", resampled)])
     print("Continuous_example.edf: the same signal at 256 Hz")
+
+    # Scalp EEG: 6 minutes of CHB-MIT patient chb10 (left out of the scalp model),
+    # seizure at 2:30-4:00. Needs `python -m seizure scalp download`.
+    case, name = scalp.EXAMPLE
+    if (scalp.DEFAULT_ROOT / case / name).exists():
+        scalp.write_example(scalp.DEFAULT_ROOT, case, name, 4468, 360, INPUT / "Scalp_example.edf")
+        print(f"Scalp_example.edf: {name}, 6 minutes, seizure at 2:30-4:00")
+    else:
+        print("Scalp_example.edf: skipped (CHB-MIT not downloaded)")
 
 
 if __name__ == "__main__":
