@@ -25,10 +25,32 @@ from seizure.data import PROJECT_ROOT
 from seizure.edf import channel_labels
 from seizure.leds import Leds
 from seizure.predict import DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, is_edf
+from seizure.scalp import ScalpDetector
 from seizure.training import MODEL_DIR, load_model_info, model_path
 
 EXAMPLE = PROJECT_ROOT / "Input" / "Continuous_example.csv"
+SCALP_EXAMPLE = PROJECT_ROOT / "Input" / "Scalp_example.edf"
 DEFAULT_MODEL = "gb"
+SCALP_ID = "scalp"
+MODEL_IDS = [*MODELS, SCALP_ID]
+SEGMENT_TILES = [
+    ("accuracy", "Accuracy", "{:.1%}"),
+    ("sensitivity", "Sensitivity", "{:.1%}"),
+    ("specificity", "Specificity", "{:.1%}"),
+    ("f1", "F1", "{:.1%}"),
+]
+SCALP_TILES = [
+    ("detected", "Seizures caught", "{:.0%}"),
+    ("false_alarms_per_hour", "False alarms/h", "{:.1f}"),
+    ("sensitivity", "Sensitivity", "{:.1%}"),
+    ("specificity", "Specificity", "{:.1%}"),
+]
+
+
+def model_label(model_id):
+    return ScalpDetector.label if model_id == SCALP_ID else MODELS[model_id].label
+
+
 SMOOTHING_CHOICES = ("1", "3", "5", "7", "9")
 THRESHOLD_CHOICES = tuple(f"{t / 100:.2f}" for t in range(10, 95, 5))
 SIDEBAR_TEXT_WIDTH = 280
@@ -84,6 +106,7 @@ class App:
         self.jobs = 0  # background jobs running
         self.training = False
         self._settings_after = None
+        self._multichannel_settings = False
 
         root.title("Epilepsy Prediction System")
         root.geometry("1200x800")
@@ -100,7 +123,7 @@ class App:
         if self.settings.get("threshold") in THRESHOLD_CHOICES:
             self.threshold.set(self.settings["threshold"])
         model_id = self.settings.get("model")
-        self.select_model(model_id if model_id in MODELS else DEFAULT_MODEL)
+        self.select_model(model_id if model_id in MODEL_IDS else DEFAULT_MODEL)
 
     # ------------------------------------------------------------------ look
 
@@ -244,7 +267,7 @@ class App:
     def _model_card(self, parent):
         card = self._card(parent, "1  Model")
         self.model_choice = tk.StringVar()
-        self.model_labels = {spec.label: mid for mid, spec in MODELS.items()}
+        self.model_labels = {model_label(mid): mid for mid in MODEL_IDS}
         self.model_box = ttk.Combobox(
             card, textvariable=self.model_choice, values=list(self.model_labels), state="readonly", width=36
         )
@@ -256,6 +279,7 @@ class App:
         tiles = ttk.Frame(card, style="Inner.TFrame")
         tiles.pack(fill="x")
         self.metric_values = {}
+        self.metric_names = []
         metrics = [
             ("accuracy", "Accuracy"),
             ("sensitivity", "Sensitivity"),
@@ -267,8 +291,10 @@ class App:
             tile.grid(row=0, column=i, sticky="w", padx=(0, 14))
             value = ttk.Label(tile, text="–", style="Metric.TLabel")
             value.pack(anchor="w")
-            ttk.Label(tile, text=name, style="StatName.TLabel").pack(anchor="w")
+            caption = ttk.Label(tile, text=name, style="StatName.TLabel")
+            caption.pack(anchor="w")
             self.metric_values[key] = value
+            self.metric_names.append((value, caption))
         tiles.pack_configure(pady=(0, 12))
 
         buttons = ttk.Frame(card, style="Inner.TFrame")
@@ -421,12 +447,12 @@ class App:
 
     def select_model(self, model_id):
         """Switch to a built-in model, loading its saved file if there is one."""
-        self.model_choice.set(MODELS[model_id].label)
+        self.model_choice.set(model_label(model_id))
         path = model_path(model_id)
         if path.exists():
-            self._load_model(path, MODELS[model_id].label, model_id)
+            self._load_model(path, model_label(model_id), model_id)
         else:
-            self._set_model(None, model_id, MODELS[model_id].label, None)
+            self._set_model(None, model_id, model_label(model_id), None)
 
     def _load_model(self, path, name, model_id=None):
         self._set_status(f"Loading {name}…")
@@ -448,9 +474,26 @@ class App:
     def _set_model(self, model, model_id, name, info):
         self.model, self.model_id, self.model_name, self.model_info = model, model_id, name, info
         metrics = (info or {}).get("metrics") or {}
-        for key, label in self.metric_values.items():
-            label.config(text=f"{metrics[key]:.1%}" if key in metrics else "–")
-        if model is None:
+        # Seizure-level results for the scalp model, per-second scores for the others.
+        tiles = SCALP_TILES if "detected" in metrics else SEGMENT_TILES
+        for (value, caption), (key, name, fmt) in zip(self.metric_names, tiles, strict=True):
+            caption.config(text=name)
+            value.config(text=fmt.format(metrics[key]) if key in metrics else "–")
+        multichannel = getattr(model, "multichannel", False) or model_id == SCALP_ID
+        if multichannel:  # its recommended settings, from patient-held-out evaluation
+            self.smoothing.set(str(getattr(model, "smoothing", 9)))
+            self.threshold.set(f"{getattr(model, 'threshold', 0.7):.2f}")
+        elif self._multichannel_settings:
+            self.smoothing.set(str(DEFAULT_SMOOTHING))
+            self.threshold.set(f"{DEFAULT_THRESHOLD:.2f}")
+        self._multichannel_settings = multichannel
+        if model is None and model_id == SCALP_ID:
+            self.model_state.config(
+                text="Not trained yet. It needs the CHB-MIT recordings (about 6 GB): run "
+                "python -m seizure scalp download, then python -m seizure scalp train."
+            )
+            self.train_button.config(text="Train", style="TButton")
+        elif model is None:
             self.model_state.config(
                 text="Not trained yet. Train it to use it; Bagging and the combined ensemble "
                 "take a few minutes."
@@ -460,7 +503,10 @@ class App:
             trained = (info or {}).get("trained_at", "")[:10]
             state = f"Trained {trained}" if trained else "Loaded from file"
             if metrics:
-                state += " · scores on recordings held out from training"
+                held_out = "patients" if multichannel else "recordings"
+                state += f" · scores on {held_out} held out from training"
+            if multichannel:
+                state += ". Needs multichannel scalp EEG (EDF)"
             self.model_state.config(text=state + ".")
             self.train_button.config(text="Retrain", style="TButton")
         can_train = model_id in MODELS and not self.training
@@ -546,8 +592,12 @@ class App:
             self._set_recording(path)
 
     def open_example(self):
-        self.sampling_rate.set("178")
-        self._set_recording(str(EXAMPLE))
+        """The example that suits the current model: multichannel EDF or a single-column CSV."""
+        if getattr(self.model, "multichannel", False) or self.model_id == SCALP_ID:
+            self._set_recording(str(SCALP_EXAMPLE))
+        else:
+            self.sampling_rate.set("178")
+            self._set_recording(str(EXAMPLE))
 
     def _set_recording(self, path):
         """Open ``path``; for EDF files, offer its channels and use its own sampling rate."""
@@ -616,7 +666,9 @@ class App:
 
     def _show(self, a, model_name):
         name = Path(a.source).name
-        if a.channel is not None:
+        if a.channels_used:
+            layout = f"{a.channels_used} channels combined · chart: {a.channel}"
+        elif a.channel is not None:
             layout = f"EDF channel {a.channel}, {a.sampling_rate:g} Hz"
         elif a.continuous:
             layout = f"continuous signal, {a.sampling_rate:g} Hz"
@@ -753,7 +805,7 @@ class App:
     def save_settings(self):
         """Remember the model and settings for next time; failure to save is not an error."""
         settings = {
-            "model": self.model_id if self.model_id in MODELS else self.settings.get("model"),
+            "model": self.model_id if self.model_id in MODEL_IDS else self.settings.get("model"),
             "smoothing": self.smoothing.get(),
             "threshold": self.threshold.get(),
             "recording_dir": self.recording_dir,

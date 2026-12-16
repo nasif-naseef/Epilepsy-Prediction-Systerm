@@ -1,0 +1,9 @@
+{
+  "seizures": 197,
+  "caught": 152,
+  "detected": 0.7715736040609137,
+  "false_alarms_per_hour": 3.846193907812175,
+  "median_delay_s": 5.0,
+  "sensitivity": 0.5317404952912452,
+  "specificity": 0.9891048314016555
+}

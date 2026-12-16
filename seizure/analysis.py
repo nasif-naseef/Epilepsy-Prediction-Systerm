@@ -50,6 +50,11 @@ class Analysis:
         return self.segments.attrs.get("channel")
 
     @property
+    def channels_used(self):
+        """How many channels a multichannel model combined (None for single-channel models)."""
+        return self.segments.attrs.get("channels_used")
+
+    @property
     def seconds(self):
         return len(self.results)
 
@@ -87,8 +92,11 @@ def analyze(
     178-sample segments are always 178 Hz, and EDF files state their own
     rate. ``channel`` picks the EDF signal (name or number, default first).
     """
-    segments = load_recording(path, sampling_rate, channel)
-    scores = seizure_scores(model, segments)
+    if getattr(model, "multichannel", False):
+        segments, scores = _multichannel(model, path, channel)
+    else:
+        segments = load_recording(path, sampling_rate, channel)
+        scores = seizure_scores(model, segments)
     results = decide(scores, segments, smoothing, threshold)
     episodes = [
         Episode(a, b, max(scores[a:b]), sum(scores[a:b]) / (b - a)) for a, b in seizure_intervals(results)
@@ -103,3 +111,24 @@ def analyze(
         threshold,
         episodes,
     )
+
+
+def _multichannel(model, path, channel):
+    """Scores from every channel of an EDF; segments of one channel for display."""
+    from .edf import read_edf
+    from .predict import is_edf, segment_signal
+
+    if not is_edf(path):
+        raise ValueError(f"{model.label} needs a multichannel EDF recording, not a CSV file")
+    channels = read_edf(path)
+    features, used = model.recording_features(channels)
+    scores = model.score_features(features).tolist()
+    from .edf import pick_channel
+
+    shown = pick_channel(channels, channel)
+    segments = segment_signal(shown.samples, shown.sampling_rate).iloc[: len(scores)]
+    scores = scores[: len(segments)]
+    segments.attrs.update(
+        sampling_rate=shown.sampling_rate, channel=shown.label, channels_used=used, continuous=True
+    )
+    return segments, scores

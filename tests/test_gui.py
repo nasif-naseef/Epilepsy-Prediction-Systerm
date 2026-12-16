@@ -342,3 +342,38 @@ def test_settings_are_remembered(app, tmp_path):
         assert fallback.recording_dir.endswith("Input")
     finally:
         root.destroy()
+
+
+def test_scalp_model_on_scalp_example(app, monkeypatch):
+    app.select_model("scalp")
+    wait(app)
+    assert app.model_id == "scalp" and getattr(app.model, "multichannel", False)
+    names = [caption.cget("text") for _, caption in app.metric_names]
+    assert names[:2] == ["Seizures caught", "False alarms/h"]
+    assert app.smoothing.get() == "9" and app.threshold.get() == "0.70"
+    assert "disabled" in app.train_button.state()  # needs the CHB-MIT download
+
+    choose(monkeypatch, "Input/Scalp_example.edf")
+    app.open_recording()
+    wait(app)
+    assert app.analysis.channels_used == 18
+    assert "18 channels combined" in app.file_info.cget("text")
+    assert any(120 <= ep.start <= 180 for ep in app.analysis.episodes)
+
+    app.channel.set("T8-P8")  # only changes the channel shown in the chart
+    app.channel_box.event_generate("<<ComboboxSelected>>")
+    wait(app)
+    assert app.analysis.channel == "T8-P8"
+
+    app.open_example()  # with the scalp model, the example is the scalp recording
+    wait(app)
+    assert app.recording.endswith("Scalp_example.edf") and app.analysis.channels_used == 18
+
+    choose(monkeypatch, EXAMPLE)  # a single-column CSV cannot be read by the scalp model
+    app.open_recording()
+    wait(app)
+    assert errors(app)[-1] == "Could not analyse recording"
+
+    app.select_model("gb")  # back to the default settings of single-channel models
+    wait(app)
+    assert app.smoothing.get() == "3" and app.threshold.get() == "0.50"
